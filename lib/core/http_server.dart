@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-
+import 'console_page.g.dart';
 import 'local_store.dart';
 import 'models.dart';
 import 'web_page.dart';
@@ -23,6 +23,10 @@ class QtHttpServer {
     this.version = '1.0.0',
     this.shareStateOf,
     this.onSharePolicySet,
+    this.throttleOf,
+    this.onThrottleSet,
+    this.onScanNow,
+    this.onOpenShared,
   });
 
   static const protocolRev = 1;
@@ -47,6 +51,18 @@ class QtHttpServer {
   /// 真正的授权必须由本机用户在 UI 上点开关——避免任意设备远程打开你的热点。
   final void Function(String peerId, String peerName, bool wantShared)?
       onSharePolicySet;
+
+  /// 当前传输限速（字节/秒，0=不限速）。供 `/api/throttle` GET 使用。
+  final int Function()? throttleOf;
+
+  /// 设置限速（字节/秒）。供 `/api/throttle` POST 使用；返回是否设置成功。
+  final bool Function(int bps)? onThrottleSet;
+
+  /// 手动触发一次设备发现（控制台「重新查找」按钮）。
+  final Future<void> Function()? onScanNow;
+
+  /// 打开共享目录（控制台「打开」按钮；Android 端为拉起文件管理器）。
+  final Future<bool> Function()? onOpenShared;
 
   final String version;
 
@@ -113,6 +129,9 @@ class QtHttpServer {
         case '/':
         case '/index.html':
           return await _html(req);
+        case '/console':
+        case '/console.html':
+          return await _console(req);
         case '/api/ping':
           return await _json(req, {'ok': true, 'rev': protocolRev});
         case '/api/info':
@@ -126,6 +145,12 @@ class QtHttpServer {
           return await _upload(req);
         case '/api/upload-status':
           return await _uploadStatus(req);
+        case '/api/throttle':
+          return await _throttle(req);
+        case '/api/scan':
+          return await _scan(req);
+        case '/api/open-shared':
+          return await _openShared(req);
         case '/api/share':
           return await _share(req);
         case '/api/peers':
@@ -190,6 +215,84 @@ class QtHttpServer {
       'model': id.model,
       'meshIp': id.meshIp,
     });
+  }
+
+  /// 内置 Web 控制台（v1.8.0）。
+  ///
+  /// 直接把桌面端同一份 `ui/index.html` 输出出去（见 console_page.g.dart），
+  /// 保证手机端与电脑端控制台永远长得一样、改一处两端同时生效。
+  /// 根路径 `/` 仍保留原来的轻量设备页，避免老链接失效。
+  Future<void> _console(HttpRequest req) async {
+    final body = utf8.encode(qtConsoleHtml);
+    req.response.headers.contentType =
+        ContentType('text', 'html', charset: 'utf-8');
+    req.response.headers.set('Cache-Control', 'no-store');
+    req.response.headers.contentLength = body.length;
+    req.response.add(body);
+    await req.response.close();
+  }
+
+  /// 传输限速读写（v1.8.0，与桌面端 `/api/throttle` 同契约）。
+  ///
+  /// GET 返回 `{ok, bytesPerSecond}`；POST 支持 `?bps=N` 或 JSON body
+  /// `{"bytesPerSecond":N}`，语义一致：0 表示不限速。
+  Future<void> _throttle(HttpRequest req) async {
+    if (req.method == 'GET') {
+      return _json(req, {
+        'ok': true,
+        'bytesPerSecond': throttleOf?.call() ?? 0,
+      });
+    }
+    if (req.method != 'POST') {
+      return _json(req, {'ok': false, 'error': 'method not allowed'}, 405);
+    }
+    var bps = int.tryParse(req.uri.queryParameters['bps'] ?? '') ?? -1;
+    if (bps < 0) {
+      try {
+        final raw = await utf8.decoder.bind(req).join();
+        if (raw.trim().isNotEmpty) {
+          final d = jsonDecode(raw);
+          if (d is Map && d['bytesPerSecond'] is num) {
+            bps = (d['bytesPerSecond'] as num).toInt();
+          }
+        }
+      } catch (_) {}
+    }
+    if (bps < 0) {
+      return _json(req, {'ok': false, 'error': 'invalid bps'}, 400);
+    }
+    final ok = onThrottleSet?.call(bps) ?? false;
+    if (!ok) {
+      return _json(req, {'ok': false, 'error': 'not supported'}, 501);
+    }
+    return _json(req, {'ok': true, 'bytesPerSecond': bps});
+  }
+
+  /// 手动触发一次设备发现（控制台「重新查找」）。
+  Future<void> _scan(HttpRequest req) async {
+    if (req.method != 'POST') {
+      return _json(req, {'ok': false, 'error': 'method not allowed'}, 405);
+    }
+    final f = onScanNow;
+    if (f == null) {
+      return _json(req, {'ok': false, 'error': 'not supported'}, 501);
+    }
+    // 不阻塞响应：扫描可能要几秒，控制台点完按钮还会自己轮询设备列表。
+    unawaited(f());
+    return _json(req, {'ok': true});
+  }
+
+  /// 打开共享目录（Android 端拉起系统文件管理器）。
+  Future<void> _openShared(HttpRequest req) async {
+    if (req.method != 'POST') {
+      return _json(req, {'ok': false, 'error': 'method not allowed'}, 405);
+    }
+    final f = onOpenShared;
+    if (f == null) {
+      return _json(req, {'ok': false, 'error': 'not supported'}, 501);
+    }
+    final ok = await f();
+    return _json(req, {'ok': ok});
   }
 
   Future<void> _peers(HttpRequest req) {

@@ -193,6 +193,60 @@ class _SettingsPageState extends State<SettingsPage> {
                 ],
               ),
             ),
+            const QtSectionTitle('网页控制台'),
+            QtCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '用手机浏览器打开与电脑端完全一致的控制台，可查看设备、'
+                    '传文件、调限速、开关网络共享。仅本机 127.0.0.1 可访问。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.5,
+                      color: QtColors.textMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          c.webConsoleUrl.isEmpty ? '服务未运行' : c.webConsoleUrl,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontFamily: 'monospace',
+                            color: QtColors.cyan,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        onPressed: c.httpRunning
+                            ? () async {
+                                final ok = await c.openWebConsole();
+                                if (!context.mounted) return;
+                                qtToast(context, ok ? '已打开控制台' : '打开失败，请检查浏览器');
+                              }
+                            : null,
+                        icon: const Icon(Icons.open_in_browser, size: 16),
+                        label: const Text('打开控制台'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final ok = await c.openSharedDirPath();
+                      if (!context.mounted) return;
+                      qtToast(context, ok ? '已打开共享目录' : '共享目录路径已复制');
+                    },
+                    icon: const Icon(Icons.folder_open, size: 16),
+                    label: const Text('打开共享目录'),
+                  ),
+                ],
+              ),
+            ),
             const QtSectionTitle('关于'),
             QtCard(
               child: Column(

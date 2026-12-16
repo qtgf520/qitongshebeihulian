@@ -308,6 +308,13 @@ class NativeBridge {
     return await _invoke<bool>('openNotificationSettings') ?? false;
   }
 
+  /// 用系统浏览器打开一个 http(s) 地址（v1.8.0，Web 控制台入口用）。
+  Future<bool> openUrl(String url) async {
+    if (!isAndroid) return false;
+    final ok = await _invoke<bool>('openUrl', {'url': url});
+    return ok ?? false;
+  }
+
   // ------------------------------------------------------------ 隐藏多任务
 
   /// 设置是否从最近任务列表隐藏本 App。
@@ -347,6 +354,16 @@ class NativeBridge {
   Future<bool> clearExtraSharedDirs() async {
     if (!isAndroid) return false;
     return await _invoke<bool>('clearExtraSharedDirs') ?? false;
+  }
+
+  /// 打开共享目录（v1.8.0，供 Web 控制台「打开共享目录」按钮用）。
+  ///
+  /// Android 侧实现：把路径写进剪贴板 + Toast 提示 + 尝试拉起系统文件管理器。
+  /// 返回值 true 表示至少完成了「复制路径」这一步，前端不必区分细节。
+  Future<bool> openShareDir(String path) async {
+    if (!isAndroid) return false;
+    final ok = await _invoke<bool>('openShareDir', {'path': path});
+    return ok ?? false;
   }
 
   // ------------------------------------------------------------ 控制中心磁贴

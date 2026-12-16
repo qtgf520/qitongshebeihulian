@@ -438,4 +438,250 @@ void main() {
     }
     expect(pm['running'], isFalse, reason: '未开共享时 running 必须为 false');
   });
+
+  // ================================================== v1.8.0 Web 控制台
+
+  test('/console 返回与桌面端同源的 HTML（含控制台关键元素）', () async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final req = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/console'),
+      );
+      final resp = await req.close();
+      expect(resp.statusCode, 200);
+      expect(resp.headers.contentType?.mimeType, 'text/html');
+      // 不缓存：改完控制台刷新即生效，避免手机浏览器拿旧页面。
+      expect(resp.headers.value('cache-control'), 'no-store');
+      final html = await resp.transform(utf8.decoder).join();
+      // 单源校验：桌面端 index.html 的核心 id 必须在手机端同样存在。
+      for (final id in [
+        'btn-scan',
+        'btn-files',
+        'btn-open',
+        'throttle',
+        'share-status',
+      ]) {
+        expect(html.contains('id="$id"'), isTrue, reason: '控制台缺元素 $id');
+      }
+      expect(html.contains('/api/throttle'), isTrue);
+      expect(html.contains('/api/scan'), isTrue);
+      expect(html.contains('/api/open-shared'), isTrue);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('/console.html 与 /console 等价（老链接兼容）', () async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final req = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/console.html'),
+      );
+      final resp = await req.close();
+      expect(resp.statusCode, 200);
+      final html = await resp.transform(utf8.decoder).join();
+      expect(html.contains('id="btn-scan"'), isTrue);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('/api/throttle GET 未注入回调时返回 0 且契约完整', () async {
+    final j = await getJson('http://127.0.0.1:${srvA.port}/api/throttle');
+    expect(j['ok'], isTrue);
+    expect(j.containsKey('bytesPerSecond'), isTrue);
+    expect(j['bytesPerSecond'], 0);
+  });
+
+  test('/api/throttle POST 未注入回调时返回 501，不静默成功', () async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/api/throttle?bps=1048576'),
+      );
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      expect(resp.statusCode, 501);
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      expect(j['ok'], isFalse);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('/api/throttle POST 无效 bps 返回 400', () async {
+    final srv = QtHttpServer(
+      identityOf: () => LocalIdentity(id: 'cccc3333', name: 'C', httpPort: 0),
+      ipListOf: () => const ['127.0.0.1'],
+      peerListOf: () => const [],
+      listFiles: () async => const [],
+      filePathOf: (n) => File('${tmpA.path}/shared/x'),
+      onIncomingFile: (n, s) {},
+      throttleOf: () => 0,
+      onThrottleSet: (bps) => true,
+    );
+    expect(await srv.start(0), isTrue);
+    final client = HttpClient();
+    try {
+      // 传空 bps 且无 body → 无法解析 → 400
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srv.port}/api/throttle'),
+      );
+      final resp = await req.close();
+      await resp.drain<void>();
+      expect(resp.statusCode, 400);
+    } finally {
+      client.close(force: true);
+      await srv.stop();
+    }
+  });
+
+  test('/api/throttle POST 注入回调后立即生效并回显', () async {
+    var cur = 0;
+    final srv = QtHttpServer(
+      identityOf: () => LocalIdentity(id: 'dddd4444', name: 'D', httpPort: 0),
+      ipListOf: () => const ['127.0.0.1'],
+      peerListOf: () => const [],
+      listFiles: () async => const [],
+      filePathOf: (n) => File('${tmpA.path}/shared/x'),
+      onIncomingFile: (n, s) {},
+      throttleOf: () => cur,
+      onThrottleSet: (bps) {
+        cur = bps;
+        return true;
+      },
+    );
+    expect(await srv.start(0), isTrue);
+    final client = HttpClient();
+    try {
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srv.port}/api/throttle?bps=524288'),
+      );
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      expect(resp.statusCode, 200);
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      expect(j['ok'], isTrue);
+      expect(j['bytesPerSecond'], 524288);
+      expect(cur, 524288, reason: '回调必须真的被调用');
+      // GET 立刻读到新值（控制台刷新下拉框依赖这条）
+      final g = await getJson('http://127.0.0.1:${srv.port}/api/throttle');
+      expect(g['bytesPerSecond'], 524288);
+    } finally {
+      client.close(force: true);
+      await srv.stop();
+    }
+  });
+
+  test('/api/scan 只接受 POST，未注入回调返回 501', () async {
+    // GET 必须 405（否则浏览器地址栏误访问会触发扫描）
+    final client = HttpClient();
+    try {
+      final g = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/api/scan'),
+      );
+      final gr = await g.close();
+      await gr.drain<void>();
+      expect(gr.statusCode, 405);
+
+      final p = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/api/scan'),
+      );
+      final pr = await p.close();
+      await pr.drain<void>();
+      expect(pr.statusCode, 501);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('/api/scan 注入回调后返回 ok 且不阻塞响应', () async {
+    var called = 0;
+    final srv = QtHttpServer(
+      identityOf: () => LocalIdentity(id: 'eeee5555', name: 'E', httpPort: 0),
+      ipListOf: () => const ['127.0.0.1'],
+      peerListOf: () => const [],
+      listFiles: () async => const [],
+      filePathOf: (n) => File('${tmpA.path}/shared/x'),
+      onIncomingFile: (n, s) {},
+      // 故意慢 800ms：若实现是 await 而非 unawaited，这个用例会明显变慢。
+      onScanNow: () async {
+        called++;
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+      },
+    );
+    expect(await srv.start(0), isTrue);
+    final client = HttpClient();
+    try {
+      final sw = Stopwatch()..start();
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srv.port}/api/scan'),
+      );
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      sw.stop();
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      expect(resp.statusCode, 200);
+      expect(j['ok'], isTrue);
+      expect(
+        sw.elapsedMilliseconds < 600,
+        isTrue,
+        reason: '响应不应等扫描跑完（实际 ${sw.elapsedMilliseconds}ms）',
+      );
+      // 扫描确实在后台启动
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(called, 1);
+    } finally {
+      client.close(force: true);
+      await srv.stop();
+    }
+  });
+
+  test('/api/open-shared 只接受 POST，未注入回调返回 501', () async {
+    final client = HttpClient();
+    try {
+      final g = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/api/open-shared'),
+      );
+      final gr = await g.close();
+      await gr.drain<void>();
+      expect(gr.statusCode, 405);
+
+      final p = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/api/open-shared'),
+      );
+      final pr = await p.close();
+      await pr.drain<void>();
+      expect(pr.statusCode, 501);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('/api/open-shared 注入回调后透传结果', () async {
+    final srv = QtHttpServer(
+      identityOf: () => LocalIdentity(id: 'ffff6666', name: 'F', httpPort: 0),
+      ipListOf: () => const ['127.0.0.1'],
+      peerListOf: () => const [],
+      listFiles: () async => const [],
+      filePathOf: (n) => File('${tmpA.path}/shared/x'),
+      onIncomingFile: (n, s) {},
+      onOpenShared: () async => true,
+    );
+    expect(await srv.start(0), isTrue);
+    final client = HttpClient();
+    try {
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srv.port}/api/open-shared'),
+      );
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      expect(resp.statusCode, 200);
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      expect(j['ok'], isTrue);
+    } finally {
+      client.close(force: true);
+      await srv.stop();
+    }
+  });
 }

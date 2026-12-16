@@ -113,6 +113,20 @@ class MeshController extends ChangeNotifier {
       'proxy': _proxy.snapshot(),
     },
     onSharePolicySet: _onShareRequest,
+    // ------------------------------- v1.8.0 Web 控制台所需 4 个回调
+    // 限速：读本机已持久化的 bps；写直接复用 setThrottleBps，
+    // 保证「控制台改限速」与「App 内改限速」走同一条路径、立即生效。
+    throttleOf: () => throttleBps,
+    onThrottleSet: (int bps) {
+      unawaited(setThrottleBps(bps));
+      return true;
+    },
+    // 重新查找设备：复用 scanNearby 的三段式（广播 burst + 子网扫 + 探活）。
+    onScanNow: () async {
+      await scanNearby();
+    },
+    // 打开共享目录：Android 无「资源管理器」，改为唤起系统文件管理器定位目录。
+    onOpenShared: _openSharedDir,
   );
 
   late final DiscoveryService _discovery = DiscoveryService(
@@ -121,7 +135,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.7.0';
+  static const String appVersion = '1.8.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -1512,6 +1526,44 @@ class MeshController extends ChangeNotifier {
     await store.saveAdvanced();
     _notify();
   }
+
+  /// 打开共享目录（Android 端，供 Web 控制台 `/api/open-shared` 调用）。
+  ///
+  /// 为什么不是直接「打开文件夹」：共享目录落在 App 私有目录
+  /// （`filesDir/qtlink/shared`），第三方文件管理器没有权限浏览。
+  /// 所以这里改为「拉起系统文件管理器到根目录 + 把路径复制到剪贴板」，
+  /// 用户能立刻拿到路径去粘贴，也不会看到「无法访问」的报错。
+  Future<bool> _openSharedDir() async {
+    if (!Platform.isAndroid) return false;
+    final ok = await _native.openShareDir(store.sharedDir.path);
+    _statusText = ok ? '已打开共享目录' : '共享目录路径已复制到剪贴板';
+    _notify();
+    return ok;
+  }
+
+  /// 打开本机 Web 控制台（v1.8.0）。
+  ///
+  /// 用 127.0.0.1 而不是局域网 IP：手机自己访问自己，不受 WiFi/热点切换影响，
+  /// 也避免把控制台误暴露给同网段的其他设备（页面无鉴权，靠本机回环隔离）。
+  Future<bool> openWebConsole() async {
+    if (_http.port == 0) {
+      _statusText = 'HTTP 服务未运行，无法打开控制台';
+      _notify();
+      return false;
+    }
+    final url = 'http://127.0.0.1:${_http.port}/console';
+    final ok = await _native.openUrl(url);
+    _statusText = ok ? '已用浏览器打开控制台' : '打开浏览器失败';
+    _notify();
+    return ok;
+  }
+
+  /// 本机 Web 控制台地址（未运行时返回空串，供 UI 展示/复制）。
+  String get webConsoleUrl =>
+      _http.port == 0 ? '' : 'http://127.0.0.1:${_http.port}/console';
+
+  /// 打开共享目录（UI 与 Web 控制台共用同一实现）。
+  Future<bool> openSharedDirPath() => _openSharedDir();
 
   /// 取消进行中的任务（下个 chunk 边界生效，已写入的字节不丢）。
   void cancelTransfer(String id) {

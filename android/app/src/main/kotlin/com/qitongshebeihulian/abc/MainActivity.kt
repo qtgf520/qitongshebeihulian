@@ -207,6 +207,14 @@ class MainActivity : FlutterActivity() {
                         result,
                     )
                     "openFile" -> openFile(call.argument<String>("path") ?: "", result)
+                    "openShareDir" -> openShareDir(
+                        call.argument<String>("path") ?: "",
+                        result,
+                    )
+                    "openUrl" -> {
+                        val url = call.argument<String>("url") ?: ""
+                        result.success(openUrl(url))
+                    }
                     "startForegroundService" -> {
                         MeshForegroundService.start(applicationContext)
                         result.success(true)
@@ -1058,6 +1066,25 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /**
+     * 用系统浏览器打开一个 http(s) 地址（v1.8.0，供「打开网页控制台」用）。
+     *
+     * 手机上浏览本机控制台最省事的路径就是丢给系统浏览器，
+     * 不必在 App 内再嵌一个 WebView（会多一份内存与兼容成本）。
+     */
+    private fun openUrl(url: String): Boolean {
+        if (url.isEmpty()) return false
+        return try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun isIgnoringBattery(): Boolean {
         return try {
             val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
@@ -1092,6 +1119,65 @@ class MainActivity : FlutterActivity() {
         } catch (_: Throwable) {
             result.success(false)
         }
+    }
+
+    // ------------------------------------------------------------ 打开共享目录
+
+    /**
+     * 打开共享目录（v1.8.0）。
+     *
+     * 共享目录位于 App 私有目录 `filesDir/qtlink/shared`，
+     * 第三方文件管理器没有权限读取它，直接 ACTION_VIEW 目录会失败。
+     * 所以这里做三件事（任一成功即算成功）：
+     *  1. 把绝对路径复制到剪贴板（用户能立刻拿去粘贴/分享）；
+     *  2. Toast 提示路径，给用户明确的视觉反馈；
+     *  3. 尝试拉起系统文件管理器停在根目录，方便顺手管理外部文件。
+     */
+    private fun openShareDir(path: String, result: MethodChannel.Result) {
+        if (path.isEmpty()) {
+            result.success(false)
+            return
+        }
+        var any = false
+        // ① 复制到剪贴板
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("qtlink-shared", path))
+            any = true
+        } catch (_: Throwable) {
+        }
+        // ② Toast 提示
+        try {
+            main.post {
+                android.widget.Toast.makeText(
+                    applicationContext,
+                    "共享目录：$path（已复制）",
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+            any = true
+        } catch (_: Throwable) {
+        }
+        // ③ 拉起系统文件管理器（尽力而为，失败不影响结果）
+        try {
+            val i = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(
+                    Uri.parse("content://com.android.externalstorage.documents/root/primary"),
+                    "vnd.android.document/root",
+                )
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(i)
+        } catch (_: Throwable) {
+            try {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        result.success(any)
     }
 
     // -------------------------------------------------------------- 权限回调

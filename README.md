@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.7.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.8.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -38,6 +38,25 @@
 | 文件接口 | `/api/files`、`/api/download`、`/api/upload`、`/api/peers` |
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
+
+## v1.8.0：手机端也有完整控制台（与电脑端同一份页面）
+以前只能在电脑上看控制台，手机要靠 App 里的几个按钮。这一版把控制台搬到了手机上，
+而且不是抄一份，是**同一份页面**：
+- 手机端新增 `http://本机IP:8089/console`，内容与 Windows 端 `ui/index.html` 完全一致；
+- 由 `tools/gen_console.sh` 自动从桌面端 HTML 生成 Dart 常量，改一处两端同时变；
+- 原来的 `http://本机IP:8089/` 轻量设备页照旧保留，老书签不断；
+- 页面带 `no-store`，改完刷新即生效。
+### 顺带补上控制台要用的 3 个接口
+手机端此前缺这三个，页面在手机上点到就是「没反应」：
+| 接口 | 作用 |
+|---|---|
+| `GET/POST /api/throttle` | 读/写传输限速（0＝不限速），与 App 内限速同一套实现，改完立即生效并持久化 |
+| `POST /api/scan` | 手动重新查找设备，立刻返回，扫描在后台跑（不让你盯着转圈） |
+| `POST /api/open-shared` | 打开共享目录，Android 侧落成「路径进剪贴板 + Toast + 尽力唤起文件管理器」 |
+回调没接上时这几个接口一律回 **501**，不会给你一个假的「成功」。
+### App 里也加了一键入口
+设置页 →「网页控制台」：显示当前地址，一键用系统浏览器打开。
+地址固定 `127.0.0.1`：页面本身不做登录，用回环地址把它锁在本机，同网段其他人打不开。
 
 ## v1.7.0：共享网络真能用（SOCKS5 + HTTP 代理引擎）
 上一版解决了「允不允许共享」，这一版把「允许之后到底怎么上网」做成了真东西：

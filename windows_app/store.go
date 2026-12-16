@@ -67,7 +67,7 @@ func (p *SharePolicy) AnyEnabled() bool {
 	return p.AllowShareToMe || p.AllowMeShareTo
 }
 
-const appVersion = "1.7.0"
+const appVersion = "1.8.0"
 
 // sanitizeName 与 Android 端 LocalStore.sanitizeName 保持同一套规则，
 // 保证两端对「非法文件名」的处理完全一致，不会出现一端能存另一端拒收。

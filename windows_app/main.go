@@ -49,7 +49,7 @@ func drainLogs() {
 func main() {
 	fmt.Println()
 	fmt.Println("  ╔══════════════════════════════════════════════╗")
-	fmt.Println("  ║     綦桐设备端到端组网 · 桌面版 1.7.0        ║")
+	fmt.Println("  ║     綦桐设备端到端组网 · 桌面版 1.8.0        ║")
 	fmt.Println("  ║     与手机 App 同一协议，自动互相发现        ║")
 	fmt.Println("  ╚══════════════════════════════════════════════╝")
 	fmt.Println()
