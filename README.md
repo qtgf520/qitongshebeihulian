@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.8.1-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.9.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -38,6 +38,33 @@
 | 文件接口 | `/api/files`、`/api/download`、`/api/upload`、`/api/peers` |
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
+
+## v1.9.0：启动崩溃真正修好了（真机 logcat 实锤）
+v1.6.0～v1.8.1 装上后卡在启动图标，这一版找到并修掉了真因。
+### 真凶是什么
+真机 logcat 原话：
+```
+Snapshot not compatible with the current VM configuration:
+  snapshot requires '... arm64 linux no-compressed-pointers'
+  but the VM has    '... arm64 android compressed-pointers'
+```
+AOT 快照编成了 **linux 目标**，Android 引擎要的是 **android + compressed-pointers**。
+两边对不上，引擎拒绝创建 isolate，进程活着但界面永远出不来——就是你看到的「卡在图标」。
+### 各版本铁证
+| 版本 | libapp.so 内嵌快照配置 | 能否启动 |
+|---|---|---|
+| v1.5.0 | `arm64 android compressed-pointers` | ✅ |
+| v1.6.0 / v1.7.0 / v1.8.1 | `arm64 linux no-compressed-pointers` | ❌ 卡图标 |
+| **v1.9.0** | `arm64 android compressed-pointers` | ✅ 真机已验证 |
+### 真机验证证据
+- 直接 `pm install` + `am start`，进程存活；
+- `logcat -s flutter:E` 与 `AndroidRuntime:E` **全空**，零错误；
+- 截图确认已进入权限引导页，四项权限状态正常。
+### v1.6～v1.8 功能全在
+每设备独立共享网络授权、SOCKS5+HTTP 同端口代理引擎、手机端 Web 控制台
+（`/console` + 限速/扫描/打开共享目录接口）——一个不少，只是以前跑不起来。
+### Windows 端
+产物名带版本号：`qtlink-windows-amd64-v1.9.0.exe`，多版本可共存。
 
 ## v1.8.0：手机端也有完整控制台（与电脑端同一份页面）
 以前只能在电脑上看控制台，手机要靠 App 里的几个按钮。这一版把控制台搬到了手机上，

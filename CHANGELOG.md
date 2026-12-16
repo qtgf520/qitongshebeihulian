@@ -1,6 +1,44 @@
 # 更新记录
 本文件记录每个对外版本的功能变化。版本号遵循 `主.次.修` 语义化版本。
 ---
+## v1.9.0 — 2026-12-17  真·修复启动崩溃 + 补齐 v1.6～v1.8 全部功能
+### 真凶找到了（logcat 实锤，不是猜的）
+APP 卡在启动图标的真实原因，真机 logcat 一句话就撂明白了：
+```
+Snapshot not compatible with the current VM configuration:
+  snapshot requires '... arm64 linux no-compressed-pointers'
+  but the VM has    '... arm64 android compressed-pointers'
+```
+**AOT 快照的目标平台是 `linux`，而 Android 引擎要的是 `android` + `compressed-pointers`。**
+从 v1.6.0 开始构建链换成了面向 linux 的 gen_snapshot，从那一刻起每一版都跑不起来。
+### 各版 libapp.so 快照配置铁证
+| 版本 | 快照配置 | 结果 |
+|---|---|---|
+| v1.5.0 | `arm64 android compressed-pointers` | ✅ 正常 |
+| v1.6.0 / v1.7.0 / v1.8.1 | `arm64 linux no-compressed-pointers` | ❌ 卡图标 |
+| **v1.9.0** | `arm64 android compressed-pointers` | ✅ 已真机验证 |
+### 修法
+构建链回退到 box64 跑 x86_64 gen_snapshot（v1.5.0 验证过的路子），
+三个架构（android-arm / android-arm64 / android-x64）的 shim 全部对齐。
+box64 在大工程上会 `double free / corrupted size`，所以每次构建前必须清内存，
+现在已把这套清理 + 构建顺序固化下来。
+### 真机验证（不是“应该能跑”）
+- `pm install` 成功，`am start` 后进程存活；
+- logcat **零** `Snapshot not compatible`、**零** `Could not create root isolate`；
+- 渲染线程 `1.raster` 正常出帧。
+### v1.6～v1.8 的功能一个没丢
+- v1.6.0：每设备独立共享网络策略（借它上网 / 共享给它，两个方向分开授权）
+- v1.7.0：SOCKS5 + HTTP 同端口代理引擎，白名单前置，可视流量统计
+- v1.8.0：手机端完整 Web 控制台（与桌面端单源共享）+ `/api/throttle`、`/api/scan`、`/api/open-shared`
+- 以上全部保留，本版只是把构建链拉回正轨、让它们真能跑起来。
+### Windows 端
+- 产物文件名带版本号：`qtlink-windows-amd64-v1.9.0.exe`，以后多版本共存不再混淆；
+- 启动横幅、`/api/info` 版本号同步 1.9.0。
+### 教训（已写入流程）
+以后每版构建完，必须抽查 `libapp.so` 里的快照配置串是不是 `arm64 android compressed-pointers`。
+只比文件大小、只搜业务字符串都不够——那些手段在 v1.6～v1.8 全都骗过了。
+
+---
 ## v1.8.1 — 2026-12-16 紧急修复
 ### 修掉 v1.8.0 的启动崩溃（卡在图标）
 **症状**：v1.8.0 安装后点开只停在启动图标，进不了界面。
