@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.6.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.7.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -38,6 +38,43 @@
 | 文件接口 | `/api/files`、`/api/download`、`/api/upload`、`/api/peers` |
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
+
+## v1.7.0：共享网络真能用（SOCKS5 + HTTP 代理引擎）
+上一版解决了「允不允许共享」，这一版把「允许之后到底怎么上网」做成了真东西：
+双端各内置一个代理引擎，被授权的设备把代理指向 `本机IP:端口` 就能借网。
+
+### 一个端口，两种协议
+代理端口固定是「HTTP 端口 +1」，同时讲 SOCKS5 和 HTTP（看首字节分流）：
+
+- SOCKS5：支持 IPv4 / 域名 / IPv6 目的地址，无认证（授权已在 IP 白名单层做完）；
+- HTTP `CONNECT`：给 HTTPS 建隧道，浏览器、curl、各类客户端都能直接用；
+- 普通 HTTP 代理：请求自动改写成 origin-form，并剥掉 `Proxy-Connection` / `Proxy-Authorization`。
+
+所以你只需要记一个端口号，用什么客户端都行。
+
+### 白名单前置：不是谁都能蹭
+代理端口接到连接的第一件事就是查对端 IP 有没有被授权，不在名单里立刻断链并计数，
+连握手都不给。手机端认三样：对端的 `ip`、`meshIp`、`advertisedIps`。
+
+代价说清楚：只认 IP 是刻意的保守选择（TCP 层拿不到设备 ID），所以**已授权设备换 IP 后需要重连一次**。
+
+### 开关与代理联动，重启自动恢复
+- 任一设备被勾上「共享给它」，代理自动开；全部撤销，代理自动停。
+- 端口被占时自动 +1..+20 退避。
+- App 与桌面端重启后，按 `advanced.json` 里保存的策略自动恢复——不会出现「上次明明开着，这次悄悄没开」。
+
+### 看得见才放心
+- 手机端组网页：开启共享后出现「网络共享（本机作出口）」卡片，显示代理地址、并发隧道、
+  累计会话、上行 / 下行流量、被拒绝次数。
+- 桌面端 Web 控制台：设备表上方实时显示同一组数据，5 秒刷新。
+
+### 这一版顺手修掉的 4 个真问题
+都是写测试时被自己抓出来的，不是猜的：
+
+1. **SOCKS5 握手整体错位**：分流时已经读过 VER 字节，握手函数又读一次，后面所有字段错一格，永远握手失败；
+2. **HTTPS 首包丢失**：客户端常把 TLS ClientHello 和 `CONNECT` 同一批发来，原实现把头部之后的字节留在局部缓冲丢掉，表现为所有 HTTPS 都连不上；
+3. **空闲隧道 20 秒被误杀**：读超时会把 keep-alive 连接当异常关掉，已改为隧道无限等待 + 主动唤醒；
+4. **僵尸协程泄漏**：隧道结束后上行协程还在空等一个超时，每条隧道挂一个 Future，长时间跑会累积。
 
 ## v1.6.0：每台设备单独设置共享网络
 ### 两个方向，分别授权

@@ -420,5 +420,22 @@ void main() {
     expect(j.containsKey('count'), isTrue);
     expect(j.containsKey('peers'), isTrue);
     expect(j['peers'], isA<List>());
+    // v1.7.0：proxy 运行态必须随 GET 一起给出，且字段与 Windows 端同构。
+    expect(j.containsKey('proxy'), isTrue, reason: '未注入回调时也必须给出 proxy 占位');
+    final proxy = j['proxy'];
+    expect(proxy, isA<Map>());
+    final pm = proxy as Map<String, dynamic>;
+    for (final k in [
+      'running',
+      'port',
+      'active',
+      'total',
+      'rejected',
+      'bytesUp',
+      'bytesDown',
+    ]) {
+      expect(pm.containsKey(k), isTrue, reason: 'proxy 缺字段 $k');
+    }
+    expect(pm['running'], isFalse, reason: '未开共享时 running 必须为 false');
   });
 }

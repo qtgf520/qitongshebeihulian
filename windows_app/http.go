@@ -38,10 +38,63 @@ type HTTPServer struct {
 	pt   *PeerTable
 	port int
 	logf func(string, ...any)
+
+	// proxy 是网络共享出口引擎（v1.7.0）。
+	//
+	// 与手机端一致：HTTP 端口 +1 就是代理端口，SOCKS5 / HTTP CONNECT 同端口。
+	proxy *ProxyEngine
 }
 
 func newHTTPServer(st *Store, pt *PeerTable, logf func(string, ...any)) *HTTPServer {
-	return &HTTPServer{st: st, pt: pt, logf: logf}
+	h := &HTTPServer{st: st, pt: pt, logf: logf}
+	h.proxy = newProxyEngine(func(ip string) bool { return h.authorizeShare(ip) }, logf)
+	return h
+}
+
+// authorizeShare 判定某 IP 是否被允许借用本机网络出口。
+//
+// 两条放行规则：
+//  1. 本机回环——同一台机器上的进程不算「借网」，且控制台自测需要它；
+//  2. 对端表里能对上 IP 且该设备 AllowMeShareTo 为真。
+//
+// 只认 IP 是刻意的保守选择：TCP 层拿不到设备 ID，宁可严格也不误放。
+func (h *HTTPServer) authorizeShare(ip string) bool {
+	if ip == "" {
+		return false
+	}
+	if ip == "127.0.0.1" || ip == "::1" {
+		return true
+	}
+	for _, p := range h.pt.snapshot() {
+		if p.IP != ip {
+			continue
+		}
+		if h.st.PolicyOf(p.ID).AllowMeShareTo {
+			return true
+		}
+	}
+	return false
+}
+
+// syncProxy 按当前授权状态启停代理（有授权才开，全关就停）。
+func (h *HTTPServer) syncProxy() {
+	if !h.st.SharingEnabled() {
+		if h.proxy.running() {
+			h.proxy.Stop()
+			h.logf("网络共享代理已停止（无授权设备）")
+		}
+		return
+	}
+	if h.proxy.running() {
+		return
+	}
+	base := h.port
+	if base <= 0 {
+		base = 8089
+	}
+	if port, err := h.proxy.Start(base + 1); err == nil && port > 0 {
+		h.logf("网络共享已开启：代理端口 %d（SOCKS5 / HTTP）", port)
+	}
 }
 
 // start 尝试在指定端口起服务；被占用时自动 +1..+20 退避（与 Android 一致）。
@@ -486,6 +539,7 @@ func (h *HTTPServer) share(w http.ResponseWriter, r *http.Request) {
 			"enabled": h.st.SharingEnabled(),
 			"count":   h.st.SharingCount(),
 			"peers":   peers,
+			"proxy":   h.proxy.Snapshot(),
 		}, 200)
 		return
 	}
@@ -527,11 +581,14 @@ func (h *HTTPServer) share(w http.ResponseWriter, r *http.Request) {
 		h.st.SetPolicy(p)
 		h.logf("共享策略更新：%s 借它网=%v 共享给它=%v",
 			p.PeerName, p.AllowShareToMe, p.AllowMeShareTo)
+		// 策略一变就同步代理启停：授权即开、撤销即停，无需用户再点一次。
+		go h.syncProxy()
 		h.writeJSON(w, map[string]any{
 			"ok":             true,
 			"peerId":         p.PeerID,
 			"allowShareToMe": p.AllowShareToMe,
 			"allowMeShareTo": p.AllowMeShareTo,
+			"proxy":          h.proxy.Snapshot(),
 		}, 200)
 		return
 	}

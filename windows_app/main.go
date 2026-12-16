@@ -49,7 +49,7 @@ func drainLogs() {
 func main() {
 	fmt.Println()
 	fmt.Println("  ╔══════════════════════════════════════════════╗")
-	fmt.Println("  ║     綦桐设备端到端组网 · 桌面版 1.6.0        ║")
+	fmt.Println("  ║     綦桐设备端到端组网 · 桌面版 1.7.0        ║")
 	fmt.Println("  ║     与手机 App 同一协议，自动互相发现        ║")
 	fmt.Println("  ╚══════════════════════════════════════════════╝")
 	fmt.Println()
@@ -80,6 +80,8 @@ func main() {
 	store.ID.HTTP = port
 	store.save()
 	logf("HTTP 服务已启动：0.0.0.0:%d", port)
+	// 按持久化的共享策略恢复代理：上次谁被授权，这次开机即生效。
+	web.syncProxy()
 	logf("★ 图形控制台：浏览器打开 http://127.0.0.1:%d/ （拖拽传文件、看设备）", port)
 
 	d := newDisco(store, peers, logf)

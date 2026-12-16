@@ -11,6 +11,7 @@ import 'local_store.dart';
 import 'models.dart';
 import 'native_bridge.dart';
 import 'port_forward_service.dart';
+import 'proxy_engine.dart';
 import 'relay_service.dart';
 import 'throttle.dart';
 import 'transfer_engine.dart';
@@ -33,6 +34,60 @@ class MeshController extends ChangeNotifier {
   /// 原生桥（供 UI 层直接调保活 / 自启等系统能力）。
   NativeBridge get native => _native;
 
+  late final ProxyEngine _proxy = ProxyEngine(
+    // 白名单：只有「明确被授权使用本机网络」的设备 IP 才能借用出口。
+    // 判定用 IP 而不是设备 ID，因为 TCP 层只拿得到对端地址；
+    // 已授权设备离线/换 IP 时按 IP 匹配会失效，这是刻意的保守策略。
+    authorize: _shareAuthorize,
+    log: (m) => logs.info(m),
+  );
+
+  /// 代理引擎（供 UI 展示端口 / 连接数）。
+  ProxyEngine get proxy => _proxy;
+
+  /// 是否允许该 IP 借用本机网络。
+  bool _shareAuthorize(String ip) {
+    if (ip.isEmpty) return false;
+    for (final p in sharePolicies) {
+      if (!p.allowMeShareTo) continue;
+      final peer = _peers.where((e) => e.id == p.peerId).toList(growable: false);
+      for (final e in peer) {
+        if (e.ip == ip) return true;
+        // 直连/P2P 场景下对端可能以 meshIp 出现。
+        if (e.meshIp.isNotEmpty && e.meshIp == ip) return true;
+        if (e.advertisedIps.contains(ip)) return true;
+      }
+    }
+    return false;
+  }
+
+  /// 按当前策略同步代理启停：有人被授权就开，全关就停。
+  ///
+  /// 端口固定取 HTTP 端口 +1，与 HTTP 服务形成「一个给 API/文件，一个给代理」的
+  /// 稳定布局，用户只需记住「端口+1 就是共享网络代理端口」。
+  Future<void> _syncShareProxy() async {
+    if (!netSharingActive) {
+      if (_proxy.running) {
+        await _proxy.stop();
+        logs.info('网络共享代理已停止（无授权设备）');
+        _notify();
+      }
+      return;
+    }
+    if (_proxy.running) {
+      _notify();
+      return;
+    }
+    final base = (httpPort > 0 ? httpPort : 8089) + 1;
+    final p = await _proxy.start(base);
+    if (p > 0) {
+      _statusText = '网络共享已开启：代理端口 $p（SOCKS5 / HTTP）';
+    } else {
+      _statusText = '网络共享启动失败：端口占用';
+    }
+    _notify();
+  }
+
   late final QtHttpServer _http = QtHttpServer(
     identityOf: () => store.identity,
     ipListOf: () => ips.map((e) => e.address).toList(growable: false),
@@ -54,6 +109,8 @@ class MeshController extends ChangeNotifier {
                 'allowMeShareTo': p.allowMeShareTo,
               })
           .toList(growable: false),
+      // 代理运行状态：对端可据此判断「本机是否真的在提供出口、端口多少」。
+      'proxy': _proxy.snapshot(),
     },
     onSharePolicySet: _onShareRequest,
   );
@@ -64,7 +121,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.6.0';
+  static const String appVersion = '1.7.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -270,6 +327,8 @@ class MeshController extends ChangeNotifier {
       await _refreshFiles();
       await refreshNetworkInfo();
       await refreshP2pStatus();
+      // 按持久化的共享策略恢复代理：上次开着共享网络，重启后不该悄悄失效。
+      unawaited(_syncShareProxy());
 
       _sweepTimer = Timer.periodic(const Duration(seconds: 4), (_) => _sweepPeers());
       _ipRefreshTimer = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -656,6 +715,9 @@ class MeshController extends ChangeNotifier {
   }
 
   /// 允许我把网络共享给对端（它走我的出口）。
+  ///
+  /// 这里会**立刻同步代理引擎启停**：开启后本机才开始监听代理端口，
+  /// 关闭且无其他授权设备时立即停掉——不留裸奔的代理端口。
   Future<void> setAllowMeShareTo(String peerId, String peerName, bool v) async {
     final p = store.policyOf(peerId)
       ..peerName = peerName
@@ -663,6 +725,7 @@ class MeshController extends ChangeNotifier {
     await store.setPolicy(p);
     logs.info(v ? '已允许 ${peerName.isEmpty ? peerId : peerName} 使用本机网络' : '已禁止对方使用本机网络');
     _statusText = v ? '已允许共享本机网络' : '已关闭共享本机网络';
+    await _syncShareProxy();
     _notify();
   }
 

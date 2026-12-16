@@ -45,8 +45,13 @@ class _MeshPageState extends State<MeshPage> {
               _selfCard(),
               const QtSectionTitle('发现与连接'),
               _discoverCard(),
-              QtSectionTitle('在线设备（${c.onlinePeers.length}/${c.peers.length}）'),
+              QtSectionTitle(
+                  '在线设备（${c.onlinePeers.length}/${c.peers.length}）'),
               _peersCard(),
+              if (c.netSharingActive) ...[
+                const QtSectionTitle('网络共享（本机作出口）'),
+                _shareProxyCard(),
+              ],
               const QtSectionTitle('附近设备（WiFi 直连）'),
               _p2pCard(),
               const QtSectionTitle('手动添加设备'),
@@ -295,6 +300,114 @@ class _MeshPageState extends State<MeshPage> {
       added > 0 ? '发现 $added 台新设备' : '未发现新设备（已刷新在线状态）',
       error: added == 0,
     );
+  }
+
+  /// 网络共享（本机作出口）实时状态卡（v1.7.0）。
+  ///
+  /// 展示代理端口、当前并发隧道、累计上/下行字节与拒绝次数。
+  /// 用户借网时最关心两件事：代理端口是几、有没有人在偷偷蹭。
+  Widget _shareProxyCard() {
+    final s = c.proxy.snapshot();
+    final running = s['running'] == true;
+    final port = (s['port'] as int?) ?? 0;
+    final active = (s['active'] as int?) ?? 0;
+    final total = (s['total'] as int?) ?? 0;
+    final rejected = (s['rejected'] as int?) ?? 0;
+    final up = (s['bytesUp'] as int?) ?? 0;
+    final down = (s['bytesDown'] as int?) ?? 0;
+    final lastError = s['lastError'] as String?;
+
+    return QtCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              QtStatusDot(online: running),
+              const SizedBox(width: 8),
+              const Text(
+                '共享代理',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              const Spacer(),
+              Text(
+                running ? '0.0.0.0:$port' : '未运行',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontFamily: 'monospace',
+                  color: running ? QtColors.cyan : QtColors.textMuted,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '同端口同时支持 SOCKS5 与 HTTP CONNECT，被授权的设备填本机地址加此端口即可借网。',
+            style: TextStyle(
+              fontSize: 11.5,
+              height: 1.45,
+              color: QtColors.textMuted,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _kvChip('并发隧道', '$active'),
+              _kvChip('累计会话', '$total'),
+              _kvChip('上行', _fmtBytes(up)),
+              _kvChip('下行', _fmtBytes(down)),
+              if (rejected > 0)
+                _kvChip('已拒绝', '$rejected', warn: true),
+            ],
+          ),
+          if (lastError != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              '最近异常：$lastError',
+              style: const TextStyle(fontSize: 11, color: QtColors.warning),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _kvChip(String label, String value, {bool warn = false}) {
+    final color = warn ? QtColors.warning : QtColors.textMuted;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: QtColors.surfaceAlt,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(label, style: TextStyle(fontSize: 11, color: color)),
+          const SizedBox(width: 6),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: warn ? QtColors.warning : QtColors.text,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _fmtBytes(int n) {
+    if (n < 1024) return '$n B';
+    if (n < 1024 * 1024) return '${(n / 1024).toStringAsFixed(1)} KB';
+    if (n < 1024 * 1024 * 1024) {
+      return '${(n / 1024 / 1024).toStringAsFixed(1)} MB';
+    }
+    return '${(n / 1024 / 1024 / 1024).toStringAsFixed(2)} GB';
   }
 
   Widget _peersCard() {

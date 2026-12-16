@@ -309,7 +309,7 @@ class QtHttpServer {
         // 越权防护：续传起点不得超过现有 .part 大小，防止伪造 offset 撑出黑洞文件。
         final partLen = (await tmp.exists()) ? (await tmp.stat()).size : 0;
         if (offsetRaw > partLen) {
-          return _json(req, {
+          return await _json(req, {
             'ok': false,
             'error': 'offset beyond part size',
             'size': partLen,
@@ -426,6 +426,17 @@ class QtHttpServer {
         'enabled': false,
         'count': 0,
         'peers': const <Map<String, dynamic>>[],
+        // proxy 占位必须给全：Windows 端同样字段，任何一端未注入回调时
+        // 契约也不能缩水，否则消费方（Web 控制台/脚本）会拿到半截结构。
+        'proxy': const <String, dynamic>{
+          'running': false,
+          'port': 0,
+          'active': 0,
+          'total': 0,
+          'rejected': 0,
+          'bytesUp': 0,
+          'bytesDown': 0,
+        },
         ...st,
       });
     }

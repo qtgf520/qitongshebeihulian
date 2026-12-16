@@ -113,13 +113,15 @@ code{
     <h2>附近设备 <span class="n" id="peer-count"></span>
       <button class="btn ghost" id="btn-scan" style="margin-left:auto;padding:6px 14px;font-size:13px">重新查找</button>
     </h2>
+    <div id="share-status" class="muted" style="margin-bottom:10px;font-size:12.5px;line-height:1.8">正在读取共享代理状态…</div>
     <table>
       <thead><tr><th style="width:34px"></th><th>设备</th><th>地址</th><th>机型</th><th>组网 IP</th><th>延迟</th><th style="width:150px">网络共享</th></tr></thead>
       <tbody id="peers"><tr><td colspan="7" class="muted">正在查找…</td></tr></tbody>
     </table>
     <div class="muted" style="margin-top:10px;font-size:12.5px;line-height:1.7">
       每台设备可单独设置：<b>借它上网</b>＝允许对方把网络给你用；<b>共享给它</b>＝允许对方走你的网络出口。
-      两个方向独立授权，随时可关。
+      两个方向独立授权，随时可关。任一设备被授权后，本机自动在本机端口+1 上开共享代理
+      （SOCKS5 与 HTTP CONNECT 同端口），对方把代理指向「本机 IP:该端口」即可上网。
     </div>
   </div>
 
@@ -213,7 +215,41 @@ code{
       var m = {};
       (d.peers || []).forEach(function(p){ m[p.peerId] = p; });
       shareMap = m;
+      renderShareStatus(d);
     }).catch(function(){});
+  }
+
+  // renderShareStatus 渲染网络共享代理运行态（v1.7.0）。
+  //
+  // 控制台要让人一眼看清：代理开没开、端口几号、有几个人在借、拒绝过几次。
+  function renderShareStatus(d){
+    var box = el("share-status");
+    if (!box) return;
+    var px = d.proxy || {};
+    var on = px.running === true;
+    var port = px.port || 0;
+    var active = px.active || 0;
+    var total = px.total || 0;
+    var rejected = px.rejected || 0;
+    function fmt(n){
+      n = n || 0;
+      if (n < 1024) return n + " B";
+      if (n < 1048576) return (n/1024).toFixed(1) + " KB";
+      if (n < 1073741824) return (n/1048576).toFixed(1) + " MB";
+      return (n/1073741824).toFixed(2) + " GB";
+    }
+    var parts = [];
+    parts.push('<span class="dot ' + (on ? "on" : "off") + '"></span> ');
+    if (on){
+      parts.push('共享代理 <code>0.0.0.0:' + port + '</code>');
+      parts.push('<span class="muted">· 并发 ' + active + ' · 累计 ' + total +
+        ' · 上行 ' + fmt(px.bytesUp) + ' · 下行 ' + fmt(px.bytesDown) + '</span>');
+      if (rejected > 0) parts.push('<span style="color:#f59e0b">· 已拒绝 ' + rejected + '</span>');
+    } else {
+      parts.push('<span class="muted">共享代理未运行（勾选下方「共享给它」后自动开启）</span>');
+    }
+    if (px.lastError) parts.push('<span class="muted">· 最近异常：' + esc(px.lastError) + '</span>');
+    box.innerHTML = parts.join("");
   }
 
   function loadMe(){
