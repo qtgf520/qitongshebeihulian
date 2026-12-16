@@ -149,6 +149,58 @@ class LocalStore {
 
   File fileInShared(String name) => File('${sharedDir.path}/${sanitizeName(name)}');
 
+  // -------------------------------------------------- 进阶配置（中继 / 转发）
+
+  /// 中继配置（frp）。
+  RelayConfig relay = RelayConfig();
+
+  /// 端口转发规则（内存态，[loadAdvanced]/[saveAdvanced] 负责持久化）。
+  final List<PortForward> forwards = <PortForward>[];
+
+  File get _advancedFile => File('${_root.path}/advanced.json');
+
+  /// 读取中继与转发配置；文件缺失或损坏时保持默认值，绝不抛错。
+  Future<void> loadAdvanced() async {
+    try {
+      final f = _advancedFile;
+      if (!await f.exists()) return;
+      final decoded = jsonDecode(await f.readAsString());
+      if (decoded is! Map) return;
+      final relayRaw = decoded['relay'];
+      if (relayRaw is Map) {
+        relay = RelayConfig.fromJson(
+          relayRaw.map((k, v) => MapEntry(k.toString(), v)),
+        );
+      }
+      final fwdRaw = decoded['forwards'];
+      if (fwdRaw is List) {
+        forwards
+          ..clear()
+          ..addAll(
+            fwdRaw.whereType<Map>().map(
+                  (e) => PortForward.fromJson(
+                    e.map((k, v) => MapEntry(k.toString(), v)),
+                  ),
+                ),
+          );
+      }
+    } catch (_) {}
+  }
+
+  /// 写入中继与转发配置（先写临时文件再改名，避免半截文件）。
+  Future<void> saveAdvanced() async {
+    try {
+      await _root.create(recursive: true);
+      final data = <String, dynamic>{
+        'relay': relay.toJson(),
+        'forwards': forwards.map((e) => e.toJson()).toList(growable: false),
+      };
+      final tmp = File('${_advancedFile.path}.part');
+      await tmp.writeAsString(jsonEncode(data), flush: true);
+      await tmp.rename(_advancedFile.path);
+    } catch (_) {}
+  }
+
   /// 防止路径穿越与非法字符。
   static String sanitizeName(String raw) {
     var name = raw.replaceAll('\\', '/');

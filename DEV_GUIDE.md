@@ -278,7 +278,8 @@ android/app/src/main/kotlin/com/qitongshebeihulian/abc/MainActivity.kt   499 行
 - 真机未验证：Shizuku 未运行导致 `pm install` / `adb` 均不可用，本轮改用双真实 HTTP 服务的 e2e 集成测试替代；UDP 互发现、WiFi Direct 在 vivo/小米等 ROM 上的实际表现需真机点按确认。
 - WiFi Direct 在部分 ROM 上需要用户在系统弹窗二次授权；组名/密码由系统生成，App 内未硬编码。
 - 大文件（>2GB）未做分片续传，当前为单流直传，中断后需重传。
-- 无后台常驻前台服务：App 被系统杀死后组网中断，重开 App 自动 `ensureAlive()` 重建服务。
+- 后台保活（v1.1.0 起）：`MeshForegroundService` 前台服务 START_STICKY + `stopWithTask=false` + `onTaskRemoved` 不自杀，从最近任务划掉 App 后组网继续；是否常驻由设置页「后台运行」开关控制，默认开启前台服务、默认关闭开机自启。唤醒锁默认不持有（中继靠 TCP 心跳、发现靠 UDP 广播），仅用户显式开启保活时持有 PARTIAL_WAKE_LOCK，上限 12 小时。
+- 隐藏多任务栏任务卡片、无线跳频属系统/驱动层能力，App 无法实现，v1.1.0 以「链路自适应（LAN→P2P→中继自动切换）」代替跳频诉求。
 
 ---
 
@@ -286,3 +287,27 @@ android/app/src/main/kotlin/com/qitongshebeihulian/abc/MainActivity.kt   499 行
 
 - 2026-12-16：创建本指南；完成 Flutter + Android 环境初始化验收（Flutter 3.50.3 stable / Dart 3.14.3 / JDK17 / SDK 36 / arm64 aapt2 / box64 NDK）；升级构建链到 Gradle 9.5.0 + AGP 9.3.1 + Kotlin 2.4.20；建立 Flutter 引擎本地 maven 镜像；修复 aapt2 架构不匹配；接入正式签名（密钥文件在仓库外）；debug APK 构建通过
 - 2026-12-16：交付 v1.0.0「綦桐设备端到端组网」（qtlink）。完成 core 8 文件 / ui 6 文件 / 499 行 Kotlin 原生层 / Manifest 重写；包名改为 `com.qitongshebeihulian.abc`；`flutter analyze` 0 error 0 warning；`flutter test` 20 项全绿（11 单测 + 9 双服务 e2e）；release APK 175.7MB（arm64）签名 v2+v3 校验通过，产物落盘至设备下载目录；新增品牌图标生成脚本 `tools/gen_icon.py`；启动页改品牌深底消除白闪；修复三处隐患（UDP 数据报 drain、后台返回前台 socket 探活重建、WiFi Direct peers 时序）
+- 2026-12-16：交付 v1.1.0「从局域网到全端互通」。新增 `RelayService`（内置 frpc v0.61.1，走 jniLibs 保可执行权限，配置模板经 `frpc verify` 校验通过）、`PortForwardManager`（本机端口→任意 host:port 双向对拷，三重端口冲突校验）、`LinkArbiter`（每 8 秒按 LAN→P2P→中继仲裁，仅变化时记日志防抖）、`StatusBus` + 首页底部状态框（链路/中继/转发/错误数 + 实时日志流，可展开滚动、可清空）、`MeshForegroundService`（START_STICKY + stopWithTask=false + onTaskRemoved 不自杀，connectedDevice 类型，IMPORTANCE_LOW 通知）、`BootReceiver`（开机自启，受 `qtlink_prefs`→`auto_start_on_boot` 控制）、保活/自启/电池白名单 9 个原生方法；设置页新增「跨网络互通 / 内网端口映射 / 后台运行」三区。`flutter analyze` 0 error 0 warning（22 项 info 为既有风格项），`flutter test` 20/20 全绿；release APK 189.7MB（versionCode 2 / versionName 1.1.0，签名与 v1.0.0 一致可覆盖升级）；端到端冒烟：本机 frps + HTTP 服务 + 内置 frpc 打通公网端口回环返回 200。修复两处隐患：转发规则可占用组网自身端口与跨规则重名、中继 localPort 在 `_http.port==0` 时兜底错误。
+## 13. 构建踩坑补充（2026-12-16 v1.1.0 实测）
+
+### AOT snapshotter 在 box64 下堆损坏
+- 现象：`corrupted size vs. prev_size while consolidating` 或 `double free or corruption (fasttop)` → `Dart snapshot generator failed with exit code -6` → `Target android_aot_release_android-arm64 failed`。
+- 诱因：box64 v0.2.6 的 dynarec 基本块优化在 glibc 堆管理上不稳，内存越紧越容易触发。
+- 处置（已固化到引擎 shim，无需每次手动）：
+  `/root/flutter/bin/cache/artifacts/engine/android-arm64-release/linux-arm64/gen_snapshot` 已改成下列内容（原文件备份为 `gen_snapshot.bak_时间戳`）：
+  ```
+  export BOX64_MALLOC_HACK=2
+  export BOX64_DYNAREC_BIGBLOCK=0
+  export BOX64_DYNAREC_STRONGMEM=2
+  exec /usr/bin/box64 <...>/linux-x64/gen_snapshot "$@"
+  ```
+- 另需保证构建前可用内存 ≥ 2.5GB：先 `pkill -f GradleDaemon; pkill -f dartvm`，再删 `build/app/intermediates/flutter` 与 `.dart_tool/flutter_build` 后重试。
+
+### libflutter.so 体积的正确认知（重要）
+- 正常 release 引擎 `libflutter.so` 约 **11.3MB**（已 strip，`readelf -S` 无 `.symtab`）。
+- 若出现 **169.8MB** 级别的 `libflutter.so`，说明 NDK strip 环节被 objcopy 兼容层跳过，包体虚胖且引擎未优化；此类包**不要对外发布**。
+- 因此 APK 正常体积应在 **31~35MB**（含内置 frpc 13.7MB）。v1.0.0 的 175.7MB 与 v1.1.0 首轮的 189.7MB 均属未 strip 的虚胖包，2026-12-16 已纠正。
+- 校验命令：`unzip -l app-release.apk | grep libflutter` 与 `unzip -o app-release.apk 'lib/arm64-v8a/libflutter.so' -d /tmp && readelf -S /tmp/lib/arm64-v8a/libflutter.so | grep symtab`。
+
+### frpc 与 strip 的冲突
+- `jniLibs/arm64-v8a/libfrpc.so` 是 statically linked 可执行文件（chmod 755），APK 内会保留其可执行属性；不要对其执行 strip，否则可能破坏 Go 运行时元数据。

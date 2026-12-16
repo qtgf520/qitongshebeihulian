@@ -7,6 +7,7 @@ import 'core/theme.dart';
 import 'ui/files_page.dart';
 import 'ui/mesh_page.dart';
 import 'ui/settings_page.dart';
+import 'ui/status_panel.dart';
 import 'ui/transfers_page.dart';
 
 void main() {
@@ -34,8 +35,10 @@ class _QtLinkAppState extends State<QtLinkApp> {
   void initState() {
     super.initState();
     // 首帧渲染后再初始化网络服务，避免启动卡白屏。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      MeshController.instance.init();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await MeshController.instance.init();
+      // 初始化完成后拉起前台服务，让服务在用户切后台后仍保持存活。
+      await MeshController.instance.native.startForegroundService();
     });
   }
 
@@ -128,13 +131,21 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               ),
             ],
           ),
-          body: IndexedStack(
-            index: _index,
-            children: const [
-              MeshPage(),
-              FilesPage(),
-              TransfersPage(),
-              SettingsPage(),
+          body: Column(
+            children: [
+              Expanded(
+                child: IndexedStack(
+                  index: _index,
+                  children: const [
+                    MeshPage(),
+                    FilesPage(),
+                    TransfersPage(),
+                    SettingsPage(),
+                  ],
+                ),
+              ),
+              // 底部状态框：链路 / 中继 / 转发 / 终端日志实时同步
+              const StatusPanel(),
             ],
           ),
           bottomNavigationBar: NavigationBar(

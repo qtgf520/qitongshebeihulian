@@ -127,6 +127,72 @@ class NativeBridge {
     final ok = await _invoke<bool>('openFile', {'path': path});
     return ok ?? false;
   }
+
+  /// 内置原生库（.so）在磁盘上的绝对路径。
+  ///
+  /// 用途：把随 APK 打包的可执行二进制（如 libfrpc.so）当普通程序 exec。
+  /// Android 10+ 只允许从应用私有目录或 nativeLibraryDir 执行二进制，
+  /// nativeLibraryDir 里的 .so 天然可执行且无需 chmod，是唯一稳的路子。
+  Future<String?> nativeLibPath(String libName) async {
+    if (!isAndroid) return null;
+    final dir = await _invoke<String>('nativeLibDir');
+    if (dir == null || dir.isEmpty) return null;
+    final path = '$dir/$libName';
+    if (!await File(path).exists()) return null;
+    return path;
+  }
+
+  // ------------------------------------------------------------ 保活 / 自启
+
+  /// 启动前台服务（保活）。
+  Future<bool> startForegroundService() async {
+    final ok = await _invoke<bool>('startForegroundService');
+    return ok ?? false;
+  }
+
+  /// 停止前台服务。
+  Future<bool> stopForegroundService() async {
+    final ok = await _invoke<bool>('stopForegroundService');
+    return ok ?? false;
+  }
+
+  /// 前台服务运行状态。
+  Future<Map<String, dynamic>> foregroundServiceState() async {
+    final raw = await _invoke<Map<dynamic, dynamic>>('foregroundServiceState');
+    if (raw == null) return <String, dynamic>{};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 开启/关闭后台保活（含唤醒锁与前台服务）。
+  Future<bool> setKeepAlive(bool enable) async {
+    final ok = await _invoke<bool>('setKeepAlive', {'enable': enable});
+    return ok ?? false;
+  }
+
+  /// 开启/关闭开机自启。
+  Future<bool> setAutoStart(bool enable) async {
+    final ok = await _invoke<bool>('setAutoStart', {'enable': enable});
+    return ok ?? false;
+  }
+
+  /// 读取保活相关偏好。
+  Future<Map<String, dynamic>> getKeepAlivePrefs() async {
+    final raw = await _invoke<Map<dynamic, dynamic>>('getKeepAlivePrefs');
+    if (raw == null) return <String, dynamic>{};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 请求加入电池优化白名单（弹系统授权页）。
+  Future<bool> requestIgnoreBattery() async {
+    final ok = await _invoke<bool>('requestIgnoreBattery');
+    return ok ?? false;
+  }
+
+  /// 是否已在电池优化白名单。
+  Future<bool> isIgnoringBattery() async {
+    final ok = await _invoke<bool>('isIgnoringBattery');
+    return ok ?? false;
+  }
 }
 
 class PickedFile {

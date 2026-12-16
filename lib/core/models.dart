@@ -2,6 +2,8 @@
 enum LinkMode {
   lan('局域网'),
   p2p('WiFi直连'),
+  relay('公网中继'),
+  ble('蓝牙通道'),
   manual('手动添加');
 
   const LinkMode(this.label);
@@ -11,6 +13,10 @@ enum LinkMode {
     switch (raw) {
       case 'p2p':
         return LinkMode.p2p;
+      case 'relay':
+        return LinkMode.relay;
+      case 'ble':
+        return LinkMode.ble;
       case 'manual':
         return LinkMode.manual;
       default:
@@ -19,6 +25,69 @@ enum LinkMode {
   }
 
   String get wire => name;
+
+  /// 链路优先级：数值越小越优先。局域网最快，中继最慢但最稳。
+  int get priority => switch (this) {
+        LinkMode.lan => 0,
+        LinkMode.p2p => 1,
+        LinkMode.relay => 2,
+        LinkMode.ble => 3,
+        LinkMode.manual => 4,
+      };
+}
+
+/// 网络传输通道类型（用于判断当前是否具备外网、WiFi 等条件）。
+enum Transport {
+  wifi('WiFi'),
+  cellular('移动网络'),
+  ethernet('有线'),
+  none('离线');
+
+  const Transport(this.label);
+  final String label;
+
+  static Transport parse(String? raw) {
+    switch (raw) {
+      case 'wifi':
+        return Transport.wifi;
+      case 'cellular':
+        return Transport.cellular;
+      case 'ethernet':
+        return Transport.ethernet;
+      default:
+        return Transport.none;
+    }
+  }
+}
+
+/// 中继服务运行状态。
+enum RelayState {
+  disabled('未启用'),
+  starting('启动中'),
+  running('已连接'),
+  reconnecting('重连中'),
+  failed('连接失败');
+
+  const RelayState(this.label);
+  final String label;
+}
+
+/// 日志级别，决定界面状态框的着色。
+enum LogLevel { info, ok, warn, error, tx, rx }
+
+/// 一条实时状态日志（首页底部状态框用）。
+class StatusLog {
+  StatusLog(this.level, this.message, {DateTime? at})
+      : at = at ?? DateTime.now();
+
+  final LogLevel level;
+  final String message;
+  final DateTime at;
+
+  String get timeLabel {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(at.hour)}:${two(at.minute)}:${two(at.second)}';
+  }
 }
 
 /// 本机的一个网络地址。
@@ -57,6 +126,9 @@ class Peer {
     this.advertisedIps = const <String>[],
     this.fileCount = 0,
     this.isManual = false,
+    this.relayHost = '',
+    this.relayPort = 0,
+    this.rttMs = 0,
   }) : lastSeen = lastSeen ?? DateTime.now();
 
   final String id;
@@ -71,7 +143,19 @@ class Peer {
   int fileCount;
   bool isManual;
 
+  /// 中继通道：对端在公网中继上的可达域名/IP。
+  String relayHost;
+  int relayPort;
+
+  /// 最近一次往返时延（毫秒），0 表示未测。
+  int rttMs;
+
   String get endpoint => '$ip:$port';
+
+  /// 中继可达时用中继地址，否则退回局域网地址。
+  String get reachableEndpoint =>
+      relayHost.isNotEmpty && relayPort > 0 ? '$relayHost:$relayPort' : endpoint;
+
   String get key => isManual ? 'manual|$ip|$port' : '$id|$ip|$port';
 
   Peer copyWith({
@@ -85,6 +169,9 @@ class Peer {
     List<String>? advertisedIps,
     int? fileCount,
     bool? isManual,
+    String? relayHost,
+    int? relayPort,
+    int? rttMs,
   }) {
     return Peer(
       id: id,
@@ -98,6 +185,9 @@ class Peer {
       advertisedIps: advertisedIps ?? this.advertisedIps,
       fileCount: fileCount ?? this.fileCount,
       isManual: isManual ?? this.isManual,
+      relayHost: relayHost ?? this.relayHost,
+      relayPort: relayPort ?? this.relayPort,
+      rttMs: rttMs ?? this.rttMs,
     );
   }
 }
@@ -206,4 +296,113 @@ class TransferTask {
   final DateTime startedAt;
 
   double get progress => total <= 0 ? 0 : (done / total).clamp(0.0, 1.0);
+}
+
+/// 一条本地端口转发规则：本机 [localPort] → 目标 host:port。
+///
+/// 用途：把「设备多端口转发 / 内网互通」做成通用能力——
+/// 例如 8080→对端 8089（网页）、5432→数据库、3389→远程桌面，
+/// 本机任意端口都能经组网通道打到对端，对端无需知道转发存在。
+class PortForward {
+  PortForward({
+    required this.id,
+    required this.label,
+    required this.localPort,
+    required this.targetHost,
+    required this.targetPort,
+    this.enabled = true,
+    this.running = false,
+    this.activeConns = 0,
+    this.totalConns = 0,
+    this.bytes = 0,
+    this.lastError = '',
+  });
+
+  final String id;
+  String label;
+  final int localPort;
+  String targetHost;
+  final int targetPort;
+  bool enabled;
+
+  /// 运行态（不持久化，启动后由转发器回填）。
+  bool running;
+  int activeConns;
+  int totalConns;
+  int bytes;
+  String lastError;
+
+  String get target => '$targetHost:$targetPort';
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'label': label,
+        'localPort': localPort,
+        'targetHost': targetHost,
+        'targetPort': targetPort,
+        'enabled': enabled,
+      };
+
+  factory PortForward.fromJson(Map<String, dynamic> json) => PortForward(
+        id: (json['id'] ?? '').toString(),
+        label: (json['label'] ?? '').toString(),
+        localPort: int.tryParse('${json['localPort']}') ?? 0,
+        targetHost: (json['targetHost'] ?? '').toString(),
+        targetPort: int.tryParse('${json['targetPort']}') ?? 0,
+        enabled: json['enabled'] != false,
+      );
+
+  /// 校验：端口范围合法、目标非空、不与自身重复。
+  String? validate() {
+    if (localPort < 1024 || localPort > 65535) return '本地端口需 1024-65535';
+    if (targetPort < 1 || targetPort > 65535) return '目标端口需 1-65535';
+    if (targetHost.trim().isEmpty) return '目标地址不能为空';
+    return null;
+  }
+}
+
+/// 中继（frp）配置，持久化在 identity.json 同级文件里。
+class RelayConfig {
+  RelayConfig({
+    this.enabled = false,
+    this.serverAddr = '',
+    this.serverPort = 5200,
+    this.token = '',
+    this.remotePort = 0,
+    this.useTls = false,
+    this.autoStart = true,
+  });
+
+  bool enabled;
+  String serverAddr;
+  int serverPort;
+  String token;
+  int remotePort;
+  bool useTls;
+
+  /// App 启动时是否自动拉起中继。
+  bool autoStart;
+
+  bool get configured =>
+      serverAddr.trim().isNotEmpty && remotePort > 0 && token.trim().isNotEmpty;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'enabled': enabled,
+        'serverAddr': serverAddr,
+        'serverPort': serverPort,
+        'token': token,
+        'remotePort': remotePort,
+        'useTls': useTls,
+        'autoStart': autoStart,
+      };
+
+  factory RelayConfig.fromJson(Map<String, dynamic> json) => RelayConfig(
+        enabled: json['enabled'] == true,
+        serverAddr: (json['serverAddr'] ?? '').toString(),
+        serverPort: int.tryParse('${json['serverPort']}') ?? 5200,
+        token: (json['token'] ?? '').toString(),
+        remotePort: int.tryParse('${json['remotePort']}') ?? 0,
+        useTls: json['useTls'] == true,
+        autoStart: json['autoStart'] != false,
+      );
 }

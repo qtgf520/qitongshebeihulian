@@ -5,9 +5,12 @@ import 'package:flutter/foundation.dart';
 
 import 'discovery.dart';
 import 'http_server.dart';
+import 'link_arbiter.dart';
 import 'local_store.dart';
 import 'models.dart';
 import 'native_bridge.dart';
+import 'port_forward_service.dart';
+import 'relay_service.dart';
 
 /// 全局组网状态中枢。
 ///
@@ -23,6 +26,9 @@ class MeshController extends ChangeNotifier {
   static const peerTimeout = Duration(seconds: 12);
 
   final NativeBridge _native = NativeBridge.instance;
+
+  /// 原生桥（供 UI 层直接调保活 / 自启等系统能力）。
+  NativeBridge get native => _native;
 
   late final QtHttpServer _http = QtHttpServer(
     identityOf: () => store.identity,
@@ -40,7 +46,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.0.0';
+  static const String appVersion = '1.1.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -59,6 +65,61 @@ class MeshController extends ChangeNotifier {
 
   Timer? _sweepTimer;
   Timer? _ipRefreshTimer;
+
+  // ------------------------------------------------- 状态总线 / 链路 / 中继
+
+  /// 实时状态日志总线（首页底部状态框订阅）。
+  final StatusBus logs = StatusBus();
+
+  /// 链路自适应仲裁器（WiFi↔P2P↔中继自动切换）。
+  late final LinkArbiter arbiter = LinkArbiter(
+    log: logs,
+    transportOf: _currentTransport,
+    lanPeerCountOf: () => onlinePeers.where((p) => !p.isManual).length,
+    relayReadyOf: () => _relay.running,
+    p2pConnectedOf: () => p2pConnected,
+  );
+
+  /// 内置 frpc 中继服务。
+  late final RelayService _relay = RelayService(
+    logSink: (level, msg) => logs.add(level, msg),
+    onState: (state, {detail}) {
+      if (detail != null && detail.isNotEmpty) {
+        logs.info('中继 ${state.label}：$detail');
+      } else {
+        logs.info('中继 ${state.label}');
+      }
+      _notify();
+    },
+  );
+
+  /// 端口转发管理器。
+  late final PortForwardManager _forwarder = PortForwardManager(
+    onUpdate: _notify,
+  );
+
+  bool _relayInited = false;
+
+  RelayService get relay => _relay;
+  PortForwardManager get forwarder => _forwarder;
+  RelayConfig get relayConfig => store.relay;
+  List<PortForward> get forwards =>
+      List<PortForward>.unmodifiable(store.forwards);
+
+  /// 当前链路模式（由仲裁器给出）。
+  LinkMode get activeLink => arbiter.active;
+
+  /// 把原生 networkInfo 映射成 Transport。
+  Transport _currentTransport() {
+    final hasNet = _netInfo['hasNetwork'] == true;
+    if (!hasNet) {
+      // 部分 ROM 不给 hasNetwork，用 wifiEnabled 兜底判断。
+      return _netInfo['wifiEnabled'] == true ? Transport.wifi : Transport.none;
+    }
+    if (_netInfo['transportWifi'] == true) return Transport.wifi;
+    if (_netInfo['transportCell'] == true) return Transport.cellular;
+    return Transport.none;
+  }
 
   // ---------------------------------------------------------------- getters
 
@@ -104,6 +165,7 @@ class MeshController extends ChangeNotifier {
     _notify();
     try {
       await store.init();
+      await store.loadAdvanced();
       await _refreshIps();
       final ok = await _http.start(identity.httpPort);
       if (!ok) {
@@ -126,6 +188,11 @@ class MeshController extends ChangeNotifier {
         unawaited(_refreshIps());
       });
 
+      // 启动链路仲裁 + 中继 + 转发规则
+      arbiter.start();
+      await _bootRelay();
+      await _bootForwards();
+
       _inited = true;
       _statusText = _http.running
           ? '已就绪 · 端口 ${_http.port}'
@@ -144,6 +211,9 @@ class MeshController extends ChangeNotifier {
   void dispose() {
     _sweepTimer?.cancel();
     _ipRefreshTimer?.cancel();
+    arbiter.dispose();
+    unawaited(_forwarder.stopAll());
+    unawaited(_relay.dispose());
     unawaited(_discovery.stop());
     unawaited(_http.stop());
     super.dispose();
@@ -653,4 +723,161 @@ class MeshController extends ChangeNotifier {
       await restartServices();
     }
   }
+
+  // -------------------------------------------------------------- 中继控制
+
+  /// App 启动时按配置决定是否拉起中继。
+  Future<void> _bootRelay() async {
+    try {
+      if (!_relayInited) {
+        final bin = await _native.nativeLibPath('libfrpc.so');
+        await _relay.init(
+          binPath: bin ?? '',
+          confDir: store.sharedDir.parent.path,
+          deviceTag: identity.id,
+        );
+        _relayInited = true;
+      }
+      final cfg = store.relay;
+      if (cfg.enabled && cfg.autoStart && cfg.configured) {
+        // 中继必须映射到真实的 HTTP 端口，否则公网进来打不到本机服务。
+        final lp = _http.port > 0 ? _http.port : identity.httpPort;
+        if (lp > 0 && lp != cfg.remotePort) {
+          logs.info('中继映射 127.0.0.1:$lp → 公网 ${cfg.serverAddr}:${cfg.remotePort}');
+        }
+        await _relay.applyConfig(
+          serverAddr: cfg.serverAddr,
+          serverPort: cfg.serverPort,
+          token: cfg.token,
+          remotePort: cfg.remotePort,
+          localPort: lp,
+          useTls: cfg.useTls,
+          autoStart: true,
+        );
+      } else if (!cfg.configured) {
+        logs.info('中继未配置（可在设置页填写服务器与端口）');
+      }
+    } catch (e) {
+      logs.warn('中继初始化异常：$e');
+    }
+  }
+
+  /// 保存中继配置并立即生效。
+  Future<void> saveRelayConfig({
+    required bool enabled,
+    required String serverAddr,
+    required int serverPort,
+    required String token,
+    required int remotePort,
+    required bool useTls,
+    required bool autoStart,
+  }) async {
+    final cfg = store.relay
+      ..enabled = enabled
+      ..serverAddr = serverAddr.trim()
+      ..serverPort = serverPort
+      ..token = token.trim()
+      ..remotePort = remotePort
+      ..useTls = useTls
+      ..autoStart = autoStart;
+    await store.saveAdvanced();
+    await _relay.stop();
+    if (enabled && cfg.configured && cfg.autoStart) {
+      await _relay.applyConfig(
+        serverAddr: cfg.serverAddr,
+        serverPort: cfg.serverPort,
+        token: cfg.token,
+        remotePort: cfg.remotePort,
+        localPort: _http.port > 0 ? _http.port : 8089,
+        useTls: cfg.useTls,
+        autoStart: true,
+      );
+    } else if (enabled && cfg.configured) {
+      logs.info('中继已启用但未开启自动启动（可点「重连中继」）');
+    }
+    _statusText = enabled ? '中继配置已保存' : '中继已关闭';
+    _notify();
+  }
+
+  /// 手动重启中继。
+  Future<void> restartRelay() async {
+    if (!store.relay.configured) {
+      _lastError = '请先填写中继服务器、令牌与公网端口';
+      _notify();
+      return;
+    }
+    await _relay.stop();
+    await _relay.start();
+    _notify();
+  }
+
+  // -------------------------------------------------------------- 端口转发
+
+  /// 启动所有 enabled 的转发规则。
+  Future<void> _bootForwards() async {
+    for (final f in store.forwards) {
+      if (f.enabled) await _forwarder.apply(f);
+    }
+  }
+
+  Future<void> addForward(PortForward rule) async {
+    final err = rule.validate();
+    if (err != null) {
+      _lastError = err;
+      _notify();
+      return;
+    }
+    // 不能占用本机自己的服务端口，否则会把 HTTP 服务/发现服务挤掉。
+    if (rule.localPort == identity.httpPort ||
+        rule.localPort == identity.discoveryPort) {
+      _lastError = '本地端口 ${rule.localPort} 已被本机组网服务占用';
+      _notify();
+      return;
+    }
+    if (store.forwards.any((e) => e.localPort == rule.localPort)) {
+      _lastError = '本地端口 ${rule.localPort} 已被其他规则占用';
+      _notify();
+      return;
+    }
+    // 自己转发到自己会造成回环，直接拦掉。
+    if (rule.targetHost.trim() == '127.0.0.1' &&
+        rule.targetPort == rule.localPort) {
+      _lastError = '目标地址与本地端口相同，会形成回环';
+      _notify();
+      return;
+    }
+    store.forwards.add(rule);
+    await store.saveAdvanced();
+    await _forwarder.apply(rule);
+    logs.ok('转发已添加 ${rule.localPort} → ${rule.target}');
+    _lastError = null;
+    _notify();
+  }
+
+  Future<void> updateForward(PortForward rule, {bool restart = true}) async {
+    final idx = store.forwards.indexWhere((e) => e.id == rule.id);
+    if (idx < 0) return;
+    store.forwards[idx] = rule;
+    await store.saveAdvanced();
+    if (restart) await _forwarder.apply(rule);
+    _notify();
+  }
+
+  Future<void> removeForward(String id) async {
+    await _forwarder.stop(id);
+    store.forwards.removeWhere((e) => e.id == id);
+    await store.saveAdvanced();
+    _notify();
+  }
+
+  Future<void> toggleForward(PortForward rule, bool enabled) async {
+    rule.enabled = enabled;
+    await store.saveAdvanced();
+    await _forwarder.apply(rule);
+    _notify();
+  }
+
+  /// 生成一条转发规则的 id。
+  String newForwardId() =>
+      'fwd-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
 }

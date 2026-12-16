@@ -115,6 +115,7 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "filesDir" -> result.success(filesDir)
+                    "nativeLibDir" -> result.success(applicationInfo.nativeLibraryDir)
                     "localAddresses" -> localAddresses(result)
                     "networkInfo" -> networkInfo(result)
                     "p2pStatus" -> p2pStatus(result)
@@ -128,6 +129,41 @@ class MainActivity : FlutterActivity() {
                         result,
                     )
                     "openFile" -> openFile(call.argument<String>("path") ?: "", result)
+                    "startForegroundService" -> {
+                        MeshForegroundService.start(applicationContext)
+                        result.success(true)
+                    }
+                    "stopForegroundService" -> {
+                        MeshForegroundService.stop(applicationContext)
+                        result.success(true)
+                    }
+                    "foregroundServiceState" -> result.success(
+                        mapOf(
+                            "running" to MeshForegroundService.running,
+                            "wakeLock" to MeshForegroundService.wakeLockEnabled,
+                        )
+                    )
+                    "setKeepAlive" -> {
+                        val enable = call.argument<Boolean>("enable") ?: false
+                        MeshForegroundService.wakeLockEnabled = enable
+                        if (enable) MeshForegroundService.start(applicationContext)
+                        else MeshForegroundService.stop(applicationContext)
+                        prefs().edit().putBoolean("foreground_service_enabled", enable).apply()
+                        result.success(true)
+                    }
+                    "setAutoStart" -> {
+                        val enable = call.argument<Boolean>("enable") ?: false
+                        prefs().edit().putBoolean(BootReceiver.KEY_AUTO_START, enable).apply()
+                        result.success(true)
+                    }
+                    "getKeepAlivePrefs" -> result.success(
+                        mapOf(
+                            "keepAlive" to prefs().getBoolean("foreground_service_enabled", true),
+                            "autoStart" to prefs().getBoolean(BootReceiver.KEY_AUTO_START, false),
+                        )
+                    )
+                    "requestIgnoreBattery" -> result.success(requestIgnoreBattery())
+                    "isIgnoringBattery" -> result.success(isIgnoringBattery())
                     else -> result.notImplemented()
                 }
             }
@@ -513,6 +549,50 @@ class MainActivity : FlutterActivity() {
             } catch (_: Throwable) {
                 main.post { result.success(null) }
             }
+        }
+    }
+
+    // ------------------------------------------------------ 保活 / 自启 / 电池
+
+    private fun prefs() = getSharedPreferences(BootReceiver.PREFS, Context.MODE_PRIVATE)
+
+    /**
+     * 引导用户把本 App 加入电池优化白名单。
+     *
+     * 这是国产 ROM 后台清理的主要防线：不进白名单，前台服务也照样被
+     * 省电策略/一键清理干掉。这里只弹系统授权页，不静默修改任何设置。
+     */
+    private fun requestIgnoreBattery(): Boolean {
+        if (isIgnoringBattery()) return true
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                val intent = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = android.net.Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+            }
+            true
+        } catch (t: Throwable) {
+            // 部分 ROM 屏蔽该 Intent，退回应用详情页让用户手动放行。
+            try {
+                val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = android.net.Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    private fun isIgnoringBattery(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Throwable) {
+            false
         }
     }
 

@@ -6,6 +6,33 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+
+    <!-- 前台服务保活：组网服务常驻（中继/发现/HTTP 不被回收） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"
+        tools:targetApi="p" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"
+        tools:targetApi="upsidedowncake" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"
+        tools:targetApi="tiramisu" />
+    <!-- 可选：用户手动开启「极致保活」时才持唤醒锁，默认不用 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 开机自启（用户手动开启开关后生效） -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- 蓝牙通道：经典蓝牙（RFCOMM，用于控制/小消息） -->
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"
+        tools:targetApi="s" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"
+        tools:targetApi="s" />
 
     <!-- WiFi Direct：Android 13+ 用 NEARBY_WIFI_DEVICES，旧版本用定位权限 -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
@@ -50,6 +77,23 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- 组网前台服务：常驻保活（中继 / 发现 / HTTP） -->
+        <service
+            android:name=".MeshForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="false" />
+        <!-- 开机自启接收器：仅在用户开启「开机自动启动」后拉起服务 -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 
     <queries>
