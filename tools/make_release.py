@@ -88,7 +88,7 @@ def main():
 
     assets = [
         f'{DOWNLOAD}/qtlink-v{ver}.apk',
-        f'{DOWNLOAD}/qtlink-windows-amd64.exe',
+        f'{DOWNLOAD}/qtlink-windows-amd64-v{ver}.exe',
         f'{DOWNLOAD}/qtlink-src-v{ver}.zip',
     ]
     upload_url = rel['upload_url']
