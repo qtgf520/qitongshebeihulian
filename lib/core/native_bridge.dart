@@ -1,0 +1,212 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+
+import 'models.dart';
+
+/// 原生桥：Wi-Fi 信息、WiFi Direct（P2P）、SAF 选文件、保存到下载目录。
+///
+/// 所有调用都做了异常兜底：原生侧缺失或抛错时返回安全默认值，
+/// 保证在无 P2P 支持的机型上 App 依然可用（降级为局域网 + 手动 IP）。
+class NativeBridge {
+  NativeBridge._();
+
+  static final NativeBridge instance = NativeBridge._();
+
+  static const _channel = MethodChannel('com.qitongshebeihulian.abc/native');
+
+  Future<T?> _invoke<T>(String method, [dynamic args]) async {
+    try {
+      return await _channel.invokeMethod<T>(method, args);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 是否运行在 Android（其余平台跳过原生能力）。
+  bool get isAndroid => Platform.isAndroid;
+
+  /// 读取本机所有非回环 IPv4 地址（接口名 + 前缀长度）。
+  Future<List<NetAddr>> localAddresses() async {
+    final result = <NetAddr>[];
+    if (!isAndroid) {
+      try {
+        final ifaces = await NetworkInterface.list(
+          type: InternetAddressType.IPv4,
+          includeLoopback: false,
+        );
+        for (final i in ifaces) {
+          for (final a in i.addresses) {
+            if (!a.isLoopback) {
+              result.add(NetAddr(
+                iface: i.name,
+                address: a.address,
+                prefixLength: 24,
+              ));
+            }
+          }
+        }
+      } catch (_) {}
+      return result;
+    }
+    final raw = await _invoke<List<dynamic>>('localAddresses');
+    if (raw == null) return result;
+    for (final item in raw) {
+      if (item is Map) {
+        result.add(NetAddr(
+          iface: (item['iface'] ?? '').toString(),
+          address: (item['address'] ?? '').toString(),
+          prefixLength: int.tryParse('${item['prefixLength']}') ?? 24,
+        ));
+      }
+    }
+    return result;
+  }
+
+  /// 本机联网信息：SSID、Wi-Fi IP、是否开启热点等。
+  Future<Map<String, dynamic>> networkInfo() async {
+    final raw = await _invoke<Map<dynamic, dynamic>>('networkInfo');
+    if (raw == null) return <String, dynamic>{};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// WiFi Direct 状态（支持 / 已连 / 本机 P2P 地址）。
+  Future<Map<String, dynamic>> p2pStatus() async {
+    final raw = await _invoke<Map<dynamic, dynamic>>('p2pStatus');
+    if (raw == null) return <String, dynamic>{'supported': false};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 触发一次 WiFi Direct 搜索，返回发现的设备列表。
+  Future<List<Map<String, dynamic>>> p2pDiscover() async {
+    final raw = await _invoke<List<dynamic>>('p2pDiscover');
+    if (raw == null) return const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => e.map((k, v) => MapEntry(k.toString(), v)))
+        .toList(growable: false);
+  }
+
+  /// 连接指定 WiFi Direct 设备（deviceAddress 来自 p2pDiscover）。
+  Future<bool> p2pConnect(String deviceAddress) async {
+    final ok = await _invoke<bool>('p2pConnect', {'address': deviceAddress});
+    return ok ?? false;
+  }
+
+  /// 断开 WiFi Direct 并移除组。
+  Future<bool> p2pDisconnect() async {
+    final ok = await _invoke<bool>('p2pDisconnect');
+    return ok ?? false;
+  }
+
+  /// 打开系统文件选择器，返回选中的文件（名称/大小/可读路径）。
+  Future<List<PickedFile>> pickFiles() async {
+    final raw = await _invoke<List<dynamic>>('pickFiles');
+    if (raw == null) return const [];
+    return raw.whereType<Map>().map((e) {
+      return PickedFile(
+        name: (e['name'] ?? 'file').toString(),
+        size: int.tryParse('${e['size']}') ?? 0,
+        path: (e['path'] ?? '').toString(),
+      );
+    }).toList(growable: false);
+  }
+
+  /// 把临时文件保存到系统下载目录（MediaStore），返回展示路径。
+  Future<String?> saveToDownloads(String tempPath, String fileName) async {
+    return _invoke<String>('saveToDownloads', {
+      'path': tempPath,
+      'name': fileName,
+    });
+  }
+
+  /// 用系统查看器打开一个本地文件。
+  Future<bool> openFile(String path) async {
+    final ok = await _invoke<bool>('openFile', {'path': path});
+    return ok ?? false;
+  }
+}
+
+class PickedFile {
+  PickedFile({required this.name, required this.size, required this.path});
+  final String name;
+  final int size;
+  final String path;
+
+  Future<int> readSize() async {
+    try {
+      return await File(path).length();
+    } catch (_) {
+      return size;
+    }
+  }
+}
+
+/// 基于 dart:io 的轻量 JSON HTTP 客户端（避免引入 http 依赖，保持零三方包）。
+class MiniHttp {
+  static Future<Map<String, dynamic>> getJson(
+    String url, {
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = timeout
+      ..idleTimeout = timeout;
+    try {
+      final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+      final resp = await req.close().timeout(timeout);
+      if (resp.statusCode != HttpStatus.ok) {
+        await resp.drain<void>();
+        throw HttpException('HTTP ${resp.statusCode}');
+      }
+      final body = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(timeout);
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) {
+        return decoded.map((k, v) => MapEntry(k.toString(), v));
+      }
+      throw const FormatException('响应不是 JSON 对象');
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static Future<List<dynamic>> getJsonList(
+    String url, {
+    String key = 'files',
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final map = await getJson(url, timeout: timeout);
+    final list = map[key];
+    return list is List ? list : const [];
+  }
+
+  static Future<void> postJson(
+    String url,
+    Map<String, dynamic> payload, {
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = timeout
+      ..idleTimeout = timeout;
+    try {
+      final bytes = utf8.encode(jsonEncode(payload));
+      final req = await client.postUrl(Uri.parse(url)).timeout(timeout);
+      req.headers.contentType = ContentType.json;
+      req.headers.set('x-qtlink-rev', '1');
+      req.contentLength = bytes.length;
+      req.add(bytes);
+      final resp = await req.close().timeout(timeout);
+      await resp.drain<void>();
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        throw HttpException('HTTP ${resp.statusCode}');
+      }
+    } finally {
+      client.close(force: true);
+    }
+  }
+}

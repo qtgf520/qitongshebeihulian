@@ -1,0 +1,20 @@
+name: qtlink
+description: 綦桐设备端到端组网 — WiFi / 附近设备自组网，IP 直连传文件与 Web 预览。
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

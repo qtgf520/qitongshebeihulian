@@ -1,0 +1,288 @@
+# DEV_GUIDE — Operit Flutter 工作区开发指南
+
+> 本文件是该工作区的**唯一流程铁律**。任何改动前必须先读完本文件，顺序不可颠倒。
+
+---
+
+## 0. 项目身份
+
+| 项 | 值 |
+|---|---|
+| 项目名 | operit_flutter_project |
+| 类型 | Flutter 跨平台模板（Android / iOS / Web / Linux / macOS / Windows） |
+| 工作区根 | `/data/user/0/com.ai.assistance.operit/files/workspace/0684d096-3d10-46f0-82a4-d2a0300a2a02` |
+| 构建环境 | Ubuntu 24.04 (proot, aarch64, root) — 通过 super_admin:terminal 访问 |
+| 包名 | 见 `android/app/build.gradle.kts` |
+| Flutter SDK | `$HOME/flutter`（即 `/root/flutter`） |
+| Android SDK | `/root/Android`（build-tools 34/35/36、platforms android-35/36/37、ndk 28.2.13676358） |
+| Java | `/usr/lib/jvm/java-17-openjdk-arm64`（JDK 17） |
+| Gradle | `/root/gradle/gradle-9.1.0`（脚本固定 wrapper 8.14） |
+
+---
+
+## 1. 环境初始化（首次或环境损坏时）
+
+```bash
+bash android/setup_android_env.sh
+```
+
+脚本行为（幂等，可重复执行）：
+1. apt 安装 wget/curl/aria2/unzip/zip/xz-utils/git
+2. 确保 JDK17 + `JAVA_HOME`
+3. 设置 `FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn`、`PUB_HOSTED_URL`（自动测速选官方或镜像）
+4. 安装 Flutter stable 到 `$HOME/flutter`（arm64 用官方 generic Linux bundle + 官方 arm64 Dart SDK 补齐）
+5. `flutter precache --linux --android`
+6. 通过 sdkmanager 安装 platform-tools / platforms;android-36 / build-tools;36.0.0 / cmake / ndk
+7. **替换 aapt2** 为 `android/tools/aapt2/aapt2-arm64-v8a`（sha256 校验，x86 版在 arm64 上跑不了）
+8. ARM64 下为 CMake/NDK 的 x86_64 工具链加 **box64** 包装，ninja 强制走 native
+9. 写 `~/.bashrc` 持久化环境变量，更新 `android/local.properties`
+10. 跑一次 Gradle warmup 让 patched aapt2 进缓存
+
+⚠️ 脚本带 `set -e`，耗时 10~30 分钟（首次要下 ~1.4G SDK），**必须后台跑**：
+
+```bash
+setsid nohup bash android/setup_android_env.sh > /tmp/flutter_setup.log 2>&1 < /dev/null &
+tail -f /tmp/flutter_setup.log
+```
+
+---
+
+## 2. 常用命令
+
+```bash
+flutter --version            # 版本自检
+flutter doctor -v            # 环境体检
+flutter pub get              # 拉依赖
+flutter analyze              # 静态检查（必须 0 error）
+flutter test                 # 单元/widget 测试
+flutter build apk --release  # Android 出包
+flutter build web --no-tree-shake-icons   # Web 出包
+flutter run -d web-server --web-hostname 0.0.0.0 --web-port 5013  # 浏览器预览
+```
+
+终端会话不继承 `~/.bashrc` 时，先手工导出：
+
+```bash
+export PATH=/root/flutter/bin:/root/Android/cmdline-tools/latest/bin:/root/Android/platform-tools:$PATH
+export ANDROID_HOME=/root/Android ANDROID_SDK_ROOT=/root/Android
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64
+export FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn
+export PUB_HOSTED_URL=https://pub.flutter-io.cn
+```
+
+---
+
+## 3. 备份纪律（强制）
+
+任何文件修改前：
+
+1. 单文件备份：`<file>.bak_<YYYYMMDD_HHMM>_<版本名>`
+2. 跨多文件/大改动：先打工作区快照
+   ```bash
+   WS=/data/user/0/com.ai.assistance.operit/files/workspace/0684d096-3d10-46f0-82a4-d2a0300a2a02
+   BK=/root/backup_ws/backup_$(date +%Y%m%d_%H%M)
+   mkdir -p $BK && tar -czf $BK/ws-0684d0.tar.gz -C $(dirname $WS) $(basename $WS)
+   ```
+3. 同类备份**只保留最近 3 个**，超出自动删除：
+   ```bash
+   ls -1dt /root/backup_ws/backup_* | tail -n +4 | xargs -r rm -rf
+   ```
+4. 改坏了优先回滚最近备份，不用 git 覆盖本地未提交改动。
+
+---
+
+## 4. 版本号规则
+
+版本号在 `pubspec.yaml` 的 `version:` 字段，格式 `主.次.修+构建号`。
+
+- 修 bug：修订位 +1，构建号 +1（`1.0.0+1` → `1.0.1+2`）
+- 加功能：次版本 +1，构建号 +1（`1.0.1+2` → `1.1.0+3`）
+- 不兼容重构：主版本 +1
+- **升号 → 备份 → 改码 → analyze → test → 构建 → 记录**，顺序不可颠倒
+- 改完同步在 `CHANGELOG.md` 追加条目（无此文件则新建）
+
+---
+
+## 5. 编码规范
+
+- 遵循 `analysis_options.yaml` 的 `flutter_lints`，`flutter analyze` 必须 0 error
+- 目录：`lib/` 放业务代码，按 `features/<模块>/` 分层；`lib/core/` 放网络、主题、常量
+- 状态管理：小项目 `setState`/`ValueNotifier`，中大型用 `provider` 或 `riverpod`（引入前先在 pubspec 声明并评估包体积）
+- 网络请求必须：超时（connect/receive ≤ 15s）+ try/catch + 错误态 UI，禁止裸 `http.get`
+- 所有异步回调（`setState` 前）必须 `if (!mounted) return;`
+- 列表用懒加载（`ListView.builder`），禁止一次性 `Column` 渲染长列表
+- 禁止硬编码密钥/Token 进代码，走 `--dart-define`
+- UI 主题色统一在 `lib/core/theme.dart`（主色靛蓝 #4F46E5、青 #06B6D4、深底 #0F172A、卡片 #1E293B）
+
+---
+
+## 6. Android 打包与签名
+
+- **当前使用证书**：`qitongshebeihulian.jks`，别名 `qitongshebeihulian`
+  - store 密码与 key 密码：`<见本地 key.properties，禁止写入仓库>`
+  - 原件：`/storage/emulated/0/1a文件大全/keystore/qitongshebeihulian.jks`
+  - 工作副本：`/root/qitongshebeihulian.jks`（复制到 ASCII 路径，避免中文目录导致 Gradle 读 properties 编码异常；sha256 与原件一致）
+  - 证书指纹：SHA-1 `98:A4:0D:D4:B2:7B:D0:24:BE:6C:DB:A3:6E:45:AA:82:B0:9C:39:25`，SHA-256 `8B:18:03:11:…:16:D9`，Owner `CN=綦桐, C=CN`，有效期至 3025-04-18
+- **密钥配置在仓库外**：`/root/key.properties`（`storeFile=/root/qitongshebeihulian.jks`）
+  - 可用 `-PqitongKeyProperties=/path/to/key.properties` 或环境变量 `QT_KEY_PROPERTIES` 覆盖
+  - 找不到配置时自动回退 debug 签名，保证 `flutter run --release` 在新检出可用
+  - **任何情况下不得把 jks / key.properties 提交入库**
+- 流程：`flutter clean` → `flutter pub get` → `flutter build apk --release` → `apksigner verify` → 版本号核对
+- ARM64 环境首次打包前必须确认 aapt2 已替换（`file $ANDROID_HOME/build-tools/*/aapt2` 显示 aarch64）
+- **签名方案**：release 输出 v2 + v3（v1 因 minSdk 24 被 AGP 正确跳过）。校验方式：
+  ```bash
+  $ANDROID_HOME/build-tools/36.0.0/apksigner verify --verbose --print-certs app-release.apk
+  ```
+- ⚠️ **AGP 9 DSL 坑**：`enableV1Signing / enableV2Signing / enableV3Signing` 属于 **SigningConfig**，写在 `signingConfigs.create("release") { ... }` 内；写在 `buildTypes.release { ... }` 里会报 `Unresolved reference`（AGP 9 的 BuildType 已不再暴露这些属性）。
+
+---
+
+## 7. 缺陷处理标准
+
+1. 先看完整报错栈，定位根因，不贴症状补丁
+2. arm64 环境常见坑：
+   - `aapt2 ... Exec format error` → 未替换 ARM64 aapt2
+   - `Could not find cmake` / cmake 段错误 → box64 包装未生效
+   - `dart-sdk ... arm64` 缺失 → 重跑脚本 `ensure_flutter_arm64_dart_sdk`
+3. 修复后必须验证：`flutter analyze` + `flutter test` + 目标平台实际构建/运行
+4. 修复可能引出的连带问题要在交付中写明
+
+---
+
+## 8. Web 预览与调试
+
+- `.operit/config.json` 已配好端口 5013 的 web-server 预览
+- 起服务：`flutter run -d web-server --web-hostname 0.0.0.0 --web-port 5013`
+- 构建产物：`build/web/`，可 `python3 -m http.server` 静态兜底
+
+---
+
+## 9. 任务收尾必报
+
+完成率 / 改动文件清单 / 备份路径 / 版本号 / 验证结果（analyze、test、build 的真实输出）/ 未完成项与阻塞原因。
+
+---
+
+## 10. ARM64 环境已知坑与修复（必读）
+
+| 症状 | 根因 | 修复 |
+|---|---|---|
+| `Your project's Gradle version (8.14.0) is lower than Flutter's minimum supported version of 9.3.1` | Flutter 3.50.3 要求 Gradle ≥9.3.1、AGP 9.3.1、Kotlin 2.4.20 | wrapper 改 `gradle-9.5.0-all.zip`；`settings.gradle.kts` 改 AGP `9.3.1` / Kotlin `2.4.20`；`app/build.gradle.kts` 去掉 `kotlin-android` 与 `kotlinOptions`，改用 `kotlin { compilerOptions { jvmTarget = JVM_17 } }` |
+| wrapper 下载 `services.gradle.org` 超时 | 官方源被限速/阻断 | 已预置到 `~/.gradle/wrapper/dists/gradle-9.5.0-all/<hash>/`，也可 `curl https://mirrors.aliyun.com/macports/distfiles/gradle/gradle-9.5.0-all.zip` |
+| `Could not GET ... download.flutter.io/io/flutter/*.jar ... 522` | storage.flutter-io.cn 引擎 CDN 间歇 522 | 已建本地 maven 镜像 `/root/flutter-maven-local`，并在 `android/build.gradle.kts` 的 `allprojects.repositories` 首位声明该本地仓库 |
+| `AAPT2 ... Daemon #0: Daemon startup failed` | AGP 9.3.1 自带 x86_64 aapt2，aarch64 无法执行 | 跑 `bash /root/fix_aapt2.sh`（把缓存内 aapt2 jar 与 transform 目录里的二进制换成 arm64 版并清 transform） |
+| Release APK 里查不到 `AndroidManifest.xml`，`apksigner` 报 `Missing AndroidManifest.xml` | 替换进去的 arm64 aapt2 比 AGP 9.3.1 内置版旧，`optimizeReleaseResources` 用它产出的 APK 是坏的（debug 不走该任务，所以 debug 正常） | `gradle.properties` 加 `android.enableResourceOptimizations=false`（已加） |
+| `Target android_aot_release_android-arm64 failed: Failed to find .../android-arm64-release/linux-arm64/gen_snapshot` | Flutter 官方只发 x86_64 宿主的 gen_snapshot（flutter/flutter#152281，源码明写 TODO），aarch64 宿主却按 `linux-arm64` 找 | 跑 `bash /root/fix_gen_snapshot.sh`（为 android-*-release/profile 建 box64 wrapper） |
+| `AOT snapshotter exited with code -6`（SIGABRT） | 构建时 R8 + AOT 并发，手机内存吃紧被杀 | 重试即可（本机实测第二次成功） |
+| `llvm-objcopy.real: error: unknown argument '-o'` | NDK x86_64 工具在 box64 下参数解析受限；**release 的 strip 任务必踩**，debug 不踩 | 已把 `$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy` 改为 bash 兼容层：把 `-o OUT IN` 重写为 `IN OUT` 后 `exec box64 .../llvm-objcopy.real`。NDK 重装或清理后必须重建该脚本，否则 release 在 strip 阶段中断 |
+| 构建内存被系统杀 | 模板 `gradle.properties` 默认 `-Xmx8G`，手机仅 11G | 已改为 `-Xmx2048m`，勿调回 |
+
+### 一次性修复脚本
+
+- `/root/fix_aapt2.sh` — 刷新 Gradle 缓存后 aapt2 又被还原时重跑
+- `/root/flutter-maven-local` — 引擎包本地仓库（debug 全套 + release 全套）
+
+### 首次构建产物实测（2026-12-16）
+
+- `build/app/outputs/flutter-apk/app-debug.apk` 671MB（含 validation layer，debug 正常）
+- 包名 `com.example.operit_flutter_project`，minSdk 24 / targetSdk 36
+- 模板默认包名已改为 `com.qitongshebeihulian.abc`（见第 11 节），上述为改名前记录
+
+---
+
+## 11. qtlink · 綦桐设备端到端组网（本项目现状）
+
+### 11.1 项目定位
+
+两台装同一 App 的 Android 设备，同一 WiFi 局域网或 WiFi Direct 附近直连时自动发现彼此，
+互看 IP/端口/设备名（可改），互传文件，浏览器可打开对方 Web 页面预览共享目录。
+
+### 11.2 工程事实
+
+| 项 | 值 |
+|---|---|
+| pubspec name | `qtlink` |
+| 包名 / applicationId | `com.qitongshebeihulian.abc` |
+| versionName / Code | `1.0.0` / `1` |
+| targetSdk / minSdk | 36 / 24 |
+| 构建命令 | `flutter build apk --release --target-platform android-arm64` |
+| 产物 | `build/app/outputs/flutter-apk/app-release.apk`（约 176MB，仅 arm64） |
+| 构建脚本 | `/tmp/qtlink_build.sh`（内含 JDK/PUB_CACHE/镜像环境变量，建议长期保留） |
+| 图标生成 | `python3 tools/gen_icon.py`（PIL 生成五档 mipmap，靛蓝→青渐变 + 三节点组网） |
+
+### 11.3 目录结构
+
+```
+lib/
+  main.dart              HomeShell：四页 IndexedStack + NavigationBar（传输任务徽标）
+  core/
+    models.dart          LinkMode / NetAddr / Peer / RemoteDeviceInfo / SharedFile / TransferTask
+    native_bridge.dart   NativeBridge 单例（MethodChannel 封装）+ MiniHttp 轻客户端
+    local_store.dart     本机配置与共享文件清单持久化（filesDir/qtlink 下）
+    theme.dart           深色主题 + AppColors（#4F46E5 / #06B6D4 / #0F172A / #1E293B）
+    web_page.dart        对端浏览器 Web 页（纯静态 HTML 模板 + 15s 自动刷新）
+    http_server.dart     QtHttpServer：8 条路由
+    discovery.dart       DiscoveryService：UDP 广播发现（magic=qtlink, rev=1）
+    mesh_controller.dart MeshController：状态聚合中枢（ChangeNotifier 单例）
+  ui/
+    widgets.dart         QtCard / QtKv / QtStatusDot / QtSectionTitle / QtEmpty / qtConfirm / qtToast
+    mesh_page.dart       组网主页 + RemoteFilesPage（对端文件浏览与拉取）
+    files_page.dart      共享目录管理 + 推送选择器
+    transfers_page.dart  传输任务进度列表
+    settings_page.dart   设备名 / 端口 / 服务状态 / 本机地址 / 关于
+test/
+  core_test.dart         11 项单测（sanitizeName、broadcastOf 掩码、sizeLabel、progress、LinkMode、Peer.key、HTML 转义）
+  e2e_test.dart          9 项端到端（双真实 QtHttpServer：ping/info/上传下载字节一致/重名加序号/穿越拦截/HTML/404/端口降级）
+android/app/src/main/kotlin/com/qitongshebeihulian/abc/MainActivity.kt   499 行原生实现
+```
+
+### 11.4 协议契约（对端与浏览器都依赖，改前必看）
+
+| 路由 | 说明 |
+|---|---|
+| `GET /` | 返回 Web 预览页（设备信息 / IP / 对端表 / 文件表 / 上传入口） |
+| `GET /api/ping` | `{ok:true, rev:1}`，用于前台探活 |
+| `GET /api/info` | `{id,name,port,platform,ips,version,rev,uptime}` |
+| `GET /api/files` | `{files:[{name,size,modified}]}` |
+| `GET /api/download?name=` | 二进制流，中文名走 RFC5987 `filename*=UTF-8''` |
+| `POST /api/upload?name=` | 收**原始字节流**（非 multipart），`.part` 临时文件 → 原子 rename |
+| `POST /api/push?name=` | 同上，供对端 App 直推 |
+| `GET /api/peers` | 对端列表 JSON |
+
+- 请求头带 `x-qtlink-rev: 1`；所有 OPTIONS 返回 CORS 预检头。
+- 发现协议 UDP 默认端口 47777，HTTP 默认 8089（被占用自动 +1..+20 退避）；心跳 2500ms；对端 12s 无心跳判离线。
+- 上传重名自动追加序号；文件名做路径穿越清洗（`..`、`/`、`\` 全拦）。
+
+### 11.5 Kotlin 原生层要点
+
+- MethodChannel 名 `com.qitongshebeihulian.abc/native`，与 Dart 侧字符串**必须一字不差**，否则全部原生调用静默失败。
+- `filesDir` 返回 `context.filesDir.absolutePath`，Dart 侧 LocalStore 再拼 `qtlink` 子目录。
+- `saveToDownloads`：API≥29 走 MediaStore.Downloads（`IS_PENDING` 1→0），API<29 走 `Environment.getExternalStoragePublicDirectory`。
+- `p2pDiscover` 内建 4 秒 `postDelayed` 才返回结果（onSuccess 只代表搜索已启动，此时 peers 列表还是空的），UI 侧必须容忍该延迟。
+- 所有通道方法 try/catch 返回默认值，无 WiFi Direct 的机型自动降级为「UDP + 手动 IP」双通道，不崩。
+
+### 11.6 本项目专属坑位
+
+| 症状 | 根因 | 修复 |
+|---|---|---|
+| analyze 报 `web_page.dart` 一堆 `missing_identifier` | 内嵌 JS 里的 `$` 被 Dart 当字符串插值解析 | JS 变量改名（`$` → `el`），避免与 Dart 插值冲突 |
+| 端口冲突不起服务 | 固定端口被占 | 启动失败在 +1..+20 内退避重试，全失败才报错 |
+| release strip 阶段 `objcopy unknown argument '-o'` | 见第 10 节 objcopy 行 | 重建 NDK objcopy bash 兼容层 |
+| 启动白闪 | 模板 LaunchTheme 是 Light + 白底 | `values/colors.xml` 定义 `qt_brand_bg`，styles 与 launch_background 全改品牌深底 |
+| 构建报 `Resource and asset merger: The file name must end with .xml or .png` | 在 `android/app/src/main/res/` 内就地生成的 `.bak_时间戳` 备份被 AGP 当资源扫描 | **res 目录内禁止放备份**，统一迁到工作区外 `/root/backup_ws/res_bak_<日期>/` 后再构建 |
+| 备份时 5 个 mipmap 同名 `ic_launcher.png.bak_*` 平铺到一个目录只剩 1 份（同名被覆盖） | 多目录同名文件摊平 mv | 备份务必**按原目录层级分目录存**（`res_bak_<日期>/mipmap-xxxhdpi/ic_launcher.png.orig_*`），否则丢了回滚兜底（本轮靠 `backup_20261216_0929_pre_qtlink/ws-src.tar.gz` 补回） |
+| 改了 Dart 代码 rebuild 后 APK 时间戳/md5 不变，疑似改动未进包 | Gradle 判 Flutter AOT 任务 UP-TO-DATE | 删除 `build/app/intermediates/flutter` + `build/app/outputs/flutter-apk` + `.dart_tool/flutter_build` 后重编；本轮清除后重编 md5 完全一致（4a92f1cc…），确认 AOT 输出可复现 |
+
+### 11.7 待办与已知限制
+
+- 真机未验证：Shizuku 未运行导致 `pm install` / `adb` 均不可用，本轮改用双真实 HTTP 服务的 e2e 集成测试替代；UDP 互发现、WiFi Direct 在 vivo/小米等 ROM 上的实际表现需真机点按确认。
+- WiFi Direct 在部分 ROM 上需要用户在系统弹窗二次授权；组名/密码由系统生成，App 内未硬编码。
+- 大文件（>2GB）未做分片续传，当前为单流直传，中断后需重传。
+- 无后台常驻前台服务：App 被系统杀死后组网中断，重开 App 自动 `ensureAlive()` 重建服务。
+
+---
+
+## 12. 变更记录
+
+- 2026-12-16：创建本指南；完成 Flutter + Android 环境初始化验收（Flutter 3.50.3 stable / Dart 3.14.3 / JDK17 / SDK 36 / arm64 aapt2 / box64 NDK）；升级构建链到 Gradle 9.5.0 + AGP 9.3.1 + Kotlin 2.4.20；建立 Flutter 引擎本地 maven 镜像；修复 aapt2 架构不匹配；接入正式签名（密钥文件在仓库外）；debug APK 构建通过
+- 2026-12-16：交付 v1.0.0「綦桐设备端到端组网」（qtlink）。完成 core 8 文件 / ui 6 文件 / 499 行 Kotlin 原生层 / Manifest 重写；包名改为 `com.qitongshebeihulian.abc`；`flutter analyze` 0 error 0 warning；`flutter test` 20 项全绿（11 单测 + 9 双服务 e2e）；release APK 175.7MB（arm64）签名 v2+v3 校验通过，落盘 `/storage/emulated/0/Download/綦桐组网-v1.0.0.apk`；新增品牌图标生成脚本 `tools/gen_icon.py`；启动页改品牌深底消除白闪；修复三处隐患（UDP 数据报 drain、后台返回前台 socket 探活重建、WiFi Direct peers 时序）

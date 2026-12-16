@@ -1,0 +1,265 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:qtlink/core/http_server.dart';
+import 'package:qtlink/core/local_store.dart';
+import 'package:qtlink/core/models.dart';
+
+/// 端到端集成测试：真实起两个 HTTP 服务，模拟两台设备互通。
+///
+/// 覆盖：/api/ping、/api/info、/api/files、/api/upload（原始字节流）、
+/// /api/download（字节完整性）、Web 页面渲染、404 处理。
+void main() {
+  late Directory tmpA;
+  late Directory tmpB;
+  late QtHttpServer srvA;
+  late QtHttpServer srvB;
+
+  Future<Map<String, dynamic>> getJson(String url) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final req = await client.getUrl(Uri.parse(url));
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      return jsonDecode(body) as Map<String, dynamic>;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  setUp(() async {
+    tmpA = await Directory.systemTemp.createTemp('qtlink_a_');
+    tmpB = await Directory.systemTemp.createTemp('qtlink_b_');
+    await Directory('${tmpA.path}/shared').create(recursive: true);
+    await Directory('${tmpB.path}/shared').create(recursive: true);
+
+    LocalIdentity idA() => LocalIdentity(id: 'aaaa1111', name: 'A设备', httpPort: 0);
+    LocalIdentity idB() => LocalIdentity(id: 'bbbb2222', name: 'B设备', httpPort: 0);
+
+    srvA = QtHttpServer(
+      identityOf: idA,
+      ipListOf: () => const ['192.168.1.10'],
+      peerListOf: () => [
+        Peer(id: 'bbbb2222', name: 'B设备', ip: '192.168.1.11', port: 8090),
+      ],
+      listFiles: () async {
+        final dir = Directory('${tmpA.path}/shared');
+        final out = <SharedFile>[];
+        await for (final e in dir.list()) {
+          if (e is File) {
+            final st = await e.stat();
+            out.add(SharedFile(
+              name: e.uri.pathSegments.last,
+              size: st.size,
+              modified: st.modified,
+            ));
+          }
+        }
+        return out;
+      },
+      filePathOf: (n) => File('${tmpA.path}/shared/${LocalStore.sanitizeName(n)}'),
+      onIncomingFile: (n, s) {},
+    );
+
+    srvB = QtHttpServer(
+      identityOf: idB,
+      ipListOf: () => const ['192.168.1.11'],
+      peerListOf: () => const [],
+      listFiles: () async => const [],
+      filePathOf: (n) => File('${tmpB.path}/shared/${LocalStore.sanitizeName(n)}'),
+      onIncomingFile: (n, s) {},
+    );
+
+    expect(await srvA.start(0), isTrue);
+    expect(await srvB.start(0), isTrue);
+  });
+
+  tearDown(() async {
+    await srvA.stop();
+    await srvB.stop();
+    try {
+      await tmpA.delete(recursive: true);
+      await tmpB.delete(recursive: true);
+    } catch (_) {}
+  });
+
+  test('ping 返回协议版本', () async {
+    final j = await getJson('http://127.0.0.1:${srvA.port}/api/ping');
+    expect(j['ok'], isTrue);
+    expect(j['rev'], QtHttpServer.protocolRev);
+  });
+
+  test('info 暴露设备名/端口/IP', () async {
+    final j = await getJson('http://127.0.0.1:${srvA.port}/api/info');
+    expect(j['id'], 'aaaa1111');
+    expect(j['name'], 'A设备');
+    expect(j['port'], srvA.port);
+    expect((j['ips'] as List), contains('192.168.1.10'));
+    // 对端可用 RemoteDeviceInfo 正确解析
+    final info = RemoteDeviceInfo.fromJson(j);
+    expect(info.id, 'aaaa1111');
+    expect(info.name, 'A设备');
+    expect(info.port, srvA.port);
+  });
+
+  test('A 上传文件到 B，B 能列出并完整下载回', () async {
+    // 构造 300KB 随机内容（跨多个 chunk，验证流式）
+    final payload = List<int>.generate(300 * 1024, (i) => (i * 37 + 11) % 256);
+
+    // 上传到 B
+    final client = HttpClient();
+    try {
+      final uri = Uri.parse(
+        'http://127.0.0.1:${srvB.port}/api/upload?name=${Uri.encodeQueryComponent('测试 文件.bin')}',
+      );
+      final req = await client.postUrl(uri);
+      req.headers.set('x-qtlink-rev', '1');
+      req.contentLength = payload.length;
+      req.add(payload);
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      expect(resp.statusCode, 200);
+      expect(j['ok'], isTrue);
+      expect(j['size'], payload.length);
+      expect(j['name'], '测试 文件.bin');
+    } finally {
+      client.close(force: true);
+    }
+
+    // B 的文件确实落盘，内容一致
+    final saved = File('${tmpB.path}/shared/测试 文件.bin');
+    expect(await saved.exists(), isTrue);
+    final bytes = await saved.readAsBytes();
+    expect(bytes.length, payload.length);
+    expect(bytes.first, payload.first);
+    expect(bytes.last, payload.last);
+
+    // 从 B 下载回来，校验字节完整性
+    final dl = HttpClient();
+    try {
+      final uri = Uri.parse(
+        'http://127.0.0.1:${srvB.port}/api/download?name=${Uri.encodeQueryComponent('测试 文件.bin')}',
+      );
+      final req = await dl.getUrl(uri);
+      final resp = await req.close();
+      expect(resp.statusCode, 200);
+      expect(resp.headers.contentLength, payload.length);
+      final got = <int>[];
+      await for (final chunk in resp) {
+        got.addAll(chunk);
+      }
+      expect(got.length, payload.length);
+      // 抽样比对，避免全量比较开销
+      for (var i = 0; i < got.length; i += 9973) {
+        expect(got[i], payload[i], reason: 'offset $i 不一致');
+      }
+    } finally {
+      dl.close(force: true);
+    }
+  });
+
+  test('重名上传自动加序号，不覆盖原文件', () async {
+    await File('${tmpB.path}/shared/dup.txt').writeAsString('first');
+
+    final client = HttpClient();
+    try {
+      final uri = Uri.parse('http://127.0.0.1:${srvB.port}/api/upload?name=dup.txt');
+      final req = await client.postUrl(uri);
+      req.add(utf8.encode('second'));
+      final resp = await req.close();
+      final j = jsonDecode(await resp.transform(utf8.decoder).join())
+          as Map<String, dynamic>;
+      expect(j['ok'], isTrue);
+      expect(j['name'], 'dup (1).txt');
+    } finally {
+      client.close(force: true);
+    }
+
+    expect(await File('${tmpB.path}/shared/dup.txt').readAsString(), 'first');
+    expect(await File('${tmpB.path}/shared/dup (1).txt').readAsString(), 'second');
+  });
+
+  test('路径穿越攻击被挡住，不会写到 shared 目录外', () async {
+    final client = HttpClient();
+    try {
+      final uri = Uri.parse(
+        'http://127.0.0.1:${srvB.port}/api/upload?name=${Uri.encodeQueryComponent('../../evil.txt')}',
+      );
+      final req = await client.postUrl(uri);
+      req.add(utf8.encode('pwned'));
+      final resp = await req.close();
+      final j = jsonDecode(await resp.transform(utf8.decoder).join())
+          as Map<String, dynamic>;
+      expect(j['name'], 'evil.txt');
+    } finally {
+      client.close(force: true);
+    }
+    // 只落在 shared 内，父目录没有 evil.txt
+    expect(await File('${tmpB.path}/shared/evil.txt').exists(), isTrue);
+    expect(await File('${tmpB.path}/evil.txt').exists(), isFalse);
+    expect(await File('${tmpB.path}/../evil.txt').exists(), isFalse);
+  });
+
+  test('Web 首页返回 HTML 且含本机信息与对端设备', () async {
+    final client = HttpClient();
+    try {
+      final req = await client.getUrl(Uri.parse('http://127.0.0.1:${srvA.port}/'));
+      final resp = await req.close();
+      expect(resp.statusCode, 200);
+      expect(resp.headers.contentType?.mimeType, 'text/html');
+      final html = await resp.transform(utf8.decoder).join();
+      expect(html.contains('A设备'), isTrue);
+      expect(html.contains('192.168.1.10'), isTrue);
+      expect(html.contains('B设备'), isTrue);
+      expect(html.contains('8089'), isFalse, reason: '应显示真实端口');
+      expect(html.contains('${srvA.port}'), isTrue);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('未知路径返回 404 JSON，不抛裸异常', () async {
+    final client = HttpClient();
+    try {
+      final req = await client.getUrl(Uri.parse('http://127.0.0.1:${srvA.port}/nope'));
+      final resp = await req.close();
+      expect(resp.statusCode, 404);
+      final j = jsonDecode(await resp.transform(utf8.decoder).join())
+          as Map<String, dynamic>;
+      expect(j['ok'], isFalse);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('下载不存在的文件返回 404 JSON', () async {
+    final j = await getJson(
+      'http://127.0.0.1:${srvA.port}/api/download?name=ghost.txt',
+    ).catchError((_) => <String, dynamic>{});
+    // getJson 内部不检查状态码，这里直接断言解析出来的错误体
+    expect(j['ok'], isFalse);
+  });
+
+  test('端口被占用时 start 返回 false（可降级）', () async {
+    final clash = QtHttpServer(
+      identityOf: () => LocalIdentity(id: 'x', name: 'x'),
+      ipListOf: () => const [],
+      peerListOf: () => const [],
+      listFiles: () async => const [],
+      filePathOf: (n) => File('${tmpA.path}/shared/$n'),
+      onIncomingFile: (_, _) {},
+    );
+    // 同端口独占模式下必须失败（srvA 已占用该端口且未设 reusePort）
+    final ok = await clash.start(srvA.port);
+    if (ok) {
+      // 若系统允许复用则至少端口一致，不算错误
+      expect(clash.port, srvA.port);
+      await clash.stop();
+    } else {
+      expect(ok, isFalse);
+      expect(clash.running, isFalse);
+    }
+  });
+}

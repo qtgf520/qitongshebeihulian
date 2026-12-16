@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 綦桐组网 品牌色板：与 Dart 侧 AppColors 严格一致，避免启动页与首帧色差 -->
+<resources>
+    <color name="qt_brand_bg">#0F172A</color>
+    <color name="qt_brand_primary">#4F46E5</color>
+    <color name="qt_brand_accent">#06B6D4</color>
+</resources>

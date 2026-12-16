@@ -1,2 +1,161 @@
-# qitongshebeihulian
-装在两台 Android 设备上，打开就自动发现彼此——同一 WiFi 走 UDP 广播（2.5 秒心跳），没有路由器就走 WiFi Direct 直连，广播被 AP 隔离拦掉就手填 IP，三条路任一通即组网成功。连上之后：双方设备名、IP、端口一目了然且随时能改；文件双向推拉带逐块进度条；手机浏览器打开 http://对方IP:8089 就能浏览、下载、上传对方共享目录。
+# 綦桐设备端到端组网 · qtlink
+
+> 两台 Android 手机，同一个 WiFi 就能组网：互相看见、互相传文件、浏览器直接预览对方的共享目录。
+> 不经过服务器，不依赖账号，不联网也能用。
+
+<p>
+<img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
+<img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
+<img alt="version" src="https://img.shields.io/badge/version-1.0.0-0F172A">
+<img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
+</p>
+
+---
+
+## 这是什么
+
+一个走内网的端到端文件通道。装在两台手机上，打开即自动发现彼此，随后：
+
+- **看得见** — 双方设备名、局域网 IP、服务端口一目了然，名字和端口都能当场改
+- **传得动** — 双向推文件/拉文件，逐块进度条，中文文件名不糊
+- **开得看** — 手机浏览器打开 `http://对方IP:8089`，就能浏览、下载、上传对方共享目录里的文件
+
+没有中转服务器，没有云端账号，没有埋点。数据只在两个局域网节点之间流动。
+
+## 三种发现方式（互为兜底）
+
+| 方式 | 适用场景 | 说明 |
+|---|---|---|
+| **UDP 广播** | 同一 WiFi 路由器下 | 2500ms 心跳，2.5 秒自动发现，12 秒无心跳判离线 |
+| **WiFi Direct** | 附近无路由器，手机对手机直连 | 走系统 P2P，部分 ROM 需在弹窗二次授权 |
+| **手动 IP** | 广播被路由器/AP 隔离拦掉时 | 直接填对方 IP + 端口，一定能连上 |
+
+三者同时启用，任一通路可用即组网成功。无 WiFi Direct 硬件的机型自动降级为「UDP + 手动 IP」，不崩盘。
+
+## 功能一览
+
+- 设备身份：设备名、HTTP 端口、发现端口均可运行时修改，写入本地持久化，重启保留
+- 共享目录管理：添加/移除共享文件，实时看到文件大小与修改时间
+- 文件传输：推送与拉取双向，逐块进度回调节流，任务列表带徽标计数
+- Web 预览：纯静态页面，15 秒自动刷新，含设备信息卡片 / IP 列表 / 对端设备表 / 文件表 / 上传入口
+- 服务自愈：从后台返回前台自动探活（`/api/ping`），socket 被系统回收则重建服务
+- 安全约束：文件名路径穿越清洗（`..`、`/`、`\` 全拦），上传走 `.part` 临时文件后原子 rename，重名自动加序号不覆盖
+
+## 技术架构
+
+```
+┌─────────────────────────────────────────────┐
+│              Flutter UI (Dart)              │
+│  主页 · 共享文件 · 传输任务 · 设置           │
+└────────────────┬────────────────────────────┘
+                 │ MeshController (ChangeNotifier 单例)
+     ┌───────────┼────────────┬──────────────┐
+     ▼           ▼            ▼              ▼
+  UDP 广播    HTTP 服务    Web 页面       本机持久化
+ Discovery   QtHttpServer  HTML 模板     LocalStore
+     │           │
+     └─────┬─────┘
+           ▼
+   Kotlin 原生层 (MethodChannel)
+   filesDir · 网卡枚举 · WiFi 状态
+   WiFi Direct · 文件选择 · MediaStore
+```
+
+### 协议契约
+
+对端 App 与浏览器都依赖这套接口，改动必须同步协议版本号。
+
+| 路由 | 说明 |
+|---|---|
+| `GET /` | Web 预览页 |
+| `GET /api/ping` | `{ok:true, rev:1}` — 前台探活用 |
+| `GET /api/info` | `{id,name,port,platform,ips,version,rev,uptime}` |
+| `GET /api/files` | `{files:[{name,size,modified}]}` |
+| `GET /api/download?name=` | 二进制流，中文名走 RFC5987 `filename*=UTF-8''` |
+| `POST /api/upload?name=` | 收原始字节流（非 multipart） |
+| `POST /api/push?name=` | 同上，供对端 App 直推 |
+| `GET /api/peers` | 对端列表 |
+
+- 请求头统一带 `x-qtlink-rev: 1`
+- 默认 HTTP 端口 8089，被占用自动 +1..+20 退避；默认发现端口 47777
+- 所有异常转 JSON，不抛裸 500
+
+## 快速开始
+
+### 环境要求
+
+- Flutter 3.50+ / Dart 3.9+
+- Android SDK（minSdk 24 / targetSdk 36）
+- JDK 17
+
+### 构建
+
+```bash
+flutter pub get
+flutter analyze          # 应为 0 error / 0 warning
+flutter test             # 20 项测试（11 单测 + 9 端到端）
+flutter build apk --release --target-platform android-arm64
+```
+
+产物：`build/app/outputs/flutter-apk/app-release.apk`
+
+### 签名
+
+签名材料**不入库**。仓库仅在 `android/app/build.gradle.kts` 里声明了查找顺序：
+
+1. `-PqitongKeyProperties=/path/to/key.properties`
+2. 环境变量 `QT_KEY_PROPERTIES`
+3. `/root/key.properties`
+4. `android/key.properties`
+
+四者都找不到时自动回退 debug 签名，保证新检出可直接跑通。
+
+### 两台设备实测步骤
+
+1. 两台手机装同一个 APK，连同一个 WiFi
+2. 各自打开 App，进「设置」确认设备名与端口
+3. 回到主页，2~3 秒内应看到对方设备出现
+4. 进「共享文件」添加文件 → 在主页选对方设备推送
+5. 手机浏览器访问 `http://对方IP:8089` 看 Web 预览页
+
+## 项目结构
+
+```
+lib/
+  main.dart              四页 IndexedStack + NavigationBar（传输徽标）
+  core/
+    models.dart          LinkMode / NetAddr / Peer / RemoteDeviceInfo / SharedFile / TransferTask
+    native_bridge.dart   MethodChannel 封装 + MiniHttp 轻客户端
+    local_store.dart     配置与文件清单持久化
+    theme.dart           深色主题 + AppColors
+    web_page.dart        Web 预览页 HTML 模板
+    http_server.dart     8 条路由的 HTTP 服务
+    discovery.dart       UDP 广播发现
+    mesh_controller.dart 状态聚合中枢
+  ui/
+    widgets.dart         通用组件
+    mesh_page.dart       组网主页 + 对端文件浏览
+    files_page.dart      共享目录管理
+    transfers_page.dart  传输任务进度
+    settings_page.dart   设备名 / 端口 / 状态
+test/
+  core_test.dart         11 项单测
+  e2e_test.dart          9 项端到端（双真实 HTTP 服务互打）
+android/app/src/main/kotlin/com/qitongshebeihulian/abc/MainActivity.kt
+tools/gen_icon.py        品牌图标生成（PIL）
+```
+
+## 已知限制
+
+- WiFi Direct 在部分 ROM 需用户手动二次授权，且不同厂商行为差异较大
+- 大文件（>2GB）不支持分片续传，中断需重传
+- 无后台常驻前台服务：App 被系统杀死后组网中断，重开自动重建
+- 仅构建 arm64 单架构
+
+## 文档
+
+- [`DEV_GUIDE.md`](DEV_GUIDE.md) — 开发规范、环境坑位表、协议契约、打包签名流程
+
+## 许可
+
+[MIT](LICENSE)
