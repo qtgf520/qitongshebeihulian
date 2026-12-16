@@ -1,0 +1,20 @@
+# 统一换行符，避免跨平台协作时产生无意义的整文件 diff
+* text=auto eol=lf
+
+# 二进制资产不做行尾转换
+*.png binary
+*.jpg binary
+*.jar binary
+*.jks binary
+*.keystore binary
+
+# 以下文件在 diff 中不显示内容
+*.aapt2 binary
+android/tools/aapt2/aapt2-arm64-v8a binary
+
+# Gradle wrapper 脚本在 Windows 上需保留 CRLF
+*.bat text eol=crlf
+
+# 语言统计忽略文档与资源
+*.md linguist-documentation
+android/app/src/main/res/** linguist-generated

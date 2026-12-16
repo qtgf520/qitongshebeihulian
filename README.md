@@ -105,7 +105,7 @@ flutter build apk --release --target-platform android-arm64
 
 1. `-PqitongKeyProperties=/path/to/key.properties`
 2. 环境变量 `QT_KEY_PROPERTIES`
-3. `/root/key.properties`
+3. `$HOME/key.properties`
 4. `android/key.properties`
 
 四者都找不到时自动回退 debug 签名，保证新检出可直接跑通。

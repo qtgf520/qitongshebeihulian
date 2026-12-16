@@ -16,7 +16,7 @@ val keyPropertiesFile: File? = run {
         ?: System.getenv("QT_KEY_PROPERTIES")
     val candidates = listOfNotNull(
         explicit?.let { file(it) },
-        File("/root/key.properties"),
+        File(System.getProperty("user.home"), "key.properties"),
         rootProject.file("key.properties")
     )
     candidates.firstOrNull { it.exists() }

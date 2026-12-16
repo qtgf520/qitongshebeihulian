@@ -8,15 +8,15 @@
 
 | 项 | 值 |
 |---|---|
-| 项目名 | operit_flutter_project |
-| 类型 | Flutter 跨平台模板（Android / iOS / Web / Linux / macOS / Windows） |
-| 工作区根 | `/data/user/0/com.ai.assistance.operit/files/workspace/0684d096-3d10-46f0-82a4-d2a0300a2a02` |
-| 构建环境 | Ubuntu 24.04 (proot, aarch64, root) — 通过 super_admin:terminal 访问 |
+| 项目名 | qtlink（綦桐设备端到端组网） |
+| 类型 | Flutter 跨平台（主目标 Android，保留 iOS / Web / Linux / macOS / Windows 骨架） |
+| 工作区根 | 仓库根目录（下文记作 `$WS`） |
+| 构建环境 | Ubuntu 24.04 (proot, aarch64) 或任意 x86_64 Linux / macOS；下文以本机为例 |
 | 包名 | 见 `android/app/build.gradle.kts` |
-| Flutter SDK | `$HOME/flutter`（即 `/root/flutter`） |
-| Android SDK | `/root/Android`（build-tools 34/35/36、platforms android-35/36/37、ndk 28.2.13676358） |
-| Java | `/usr/lib/jvm/java-17-openjdk-arm64`（JDK 17） |
-| Gradle | `/root/gradle/gradle-9.1.0`（脚本固定 wrapper 8.14） |
+| Flutter SDK | `$HOME/flutter` |
+| Android SDK | `$ANDROID_HOME`（本机为 `$HOME/Android`，含 build-tools / platforms / ndk） |
+| Java | JDK 17 |
+| Gradle | 由 `android/gradle/wrapper` 固定版本，无需预装 |
 
 ---
 
@@ -63,9 +63,9 @@ flutter run -d web-server --web-hostname 0.0.0.0 --web-port 5013  # 浏览器预
 终端会话不继承 `~/.bashrc` 时，先手工导出：
 
 ```bash
-export PATH=/root/flutter/bin:/root/Android/cmdline-tools/latest/bin:/root/Android/platform-tools:$PATH
-export ANDROID_HOME=/root/Android ANDROID_SDK_ROOT=/root/Android
-export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64
+export PATH=$HOME/flutter/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
+export ANDROID_HOME=${ANDROID_HOME:-$HOME/Android} ANDROID_SDK_ROOT=$ANDROID_HOME
+export JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk}
 export FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn
 export PUB_HOSTED_URL=https://pub.flutter-io.cn
 ```
@@ -79,13 +79,13 @@ export PUB_HOSTED_URL=https://pub.flutter-io.cn
 1. 单文件备份：`<file>.bak_<YYYYMMDD_HHMM>_<版本名>`
 2. 跨多文件/大改动：先打工作区快照
    ```bash
-   WS=/data/user/0/com.ai.assistance.operit/files/workspace/0684d096-3d10-46f0-82a4-d2a0300a2a02
-   BK=/root/backup_ws/backup_$(date +%Y%m%d_%H%M)
-   mkdir -p $BK && tar -czf $BK/ws-0684d0.tar.gz -C $(dirname $WS) $(basename $WS)
+   WS=$(git rev-parse --show-toplevel)
+   BK=$HOME/backup_ws/backup_$(date +%Y%m%d_%H%M)
+   mkdir -p $BK && tar -czf $BK/ws.tar.gz -C $(dirname $WS) $(basename $WS)
    ```
 3. 同类备份**只保留最近 3 个**，超出自动删除：
    ```bash
-   ls -1dt /root/backup_ws/backup_* | tail -n +4 | xargs -r rm -rf
+   ls -1dt $HOME/backup_ws/backup_* | tail -n +4 | xargs -r rm -rf
    ```
 4. 改坏了优先回滚最近备份，不用 git 覆盖本地未提交改动。
 
@@ -120,10 +120,10 @@ export PUB_HOSTED_URL=https://pub.flutter-io.cn
 
 - **当前使用证书**：`qitongshebeihulian.jks`，别名 `qitongshebeihulian`
   - store 密码与 key 密码：`<见本地 key.properties，禁止写入仓库>`
-  - 原件：`/storage/emulated/0/1a文件大全/keystore/qitongshebeihulian.jks`
-  - 工作副本：`/root/qitongshebeihulian.jks`（复制到 ASCII 路径，避免中文目录导致 Gradle 读 properties 编码异常；sha256 与原件一致）
+  - 原件：保存在本机离线介质（不入库、不公开）
+  - 工作副本：复制到纯 ASCII 路径后使用（避免中文目录导致 Gradle 读 properties 编码异常；sha256 需与原件一致）
   - 证书指纹：SHA-1 `98:A4:0D:D4:B2:7B:D0:24:BE:6C:DB:A3:6E:45:AA:82:B0:9C:39:25`，SHA-256 `8B:18:03:11:…:16:D9`，Owner `CN=綦桐, C=CN`，有效期至 3025-04-18
-- **密钥配置在仓库外**：`/root/key.properties`（`storeFile=/root/qitongshebeihulian.jks`）
+- **密钥配置在仓库外**：`key.properties`（`storeFile=<绝对路径>`）
   - 可用 `-PqitongKeyProperties=/path/to/key.properties` 或环境变量 `QT_KEY_PROPERTIES` 覆盖
   - 找不到配置时自动回退 debug 签名，保证 `flutter run --release` 在新检出可用
   - **任何情况下不得把 jks / key.properties 提交入库**
@@ -169,18 +169,18 @@ export PUB_HOSTED_URL=https://pub.flutter-io.cn
 |---|---|---|
 | `Your project's Gradle version (8.14.0) is lower than Flutter's minimum supported version of 9.3.1` | Flutter 3.50.3 要求 Gradle ≥9.3.1、AGP 9.3.1、Kotlin 2.4.20 | wrapper 改 `gradle-9.5.0-all.zip`；`settings.gradle.kts` 改 AGP `9.3.1` / Kotlin `2.4.20`；`app/build.gradle.kts` 去掉 `kotlin-android` 与 `kotlinOptions`，改用 `kotlin { compilerOptions { jvmTarget = JVM_17 } }` |
 | wrapper 下载 `services.gradle.org` 超时 | 官方源被限速/阻断 | 已预置到 `~/.gradle/wrapper/dists/gradle-9.5.0-all/<hash>/`，也可 `curl https://mirrors.aliyun.com/macports/distfiles/gradle/gradle-9.5.0-all.zip` |
-| `Could not GET ... download.flutter.io/io/flutter/*.jar ... 522` | storage.flutter-io.cn 引擎 CDN 间歇 522 | 已建本地 maven 镜像 `/root/flutter-maven-local`，并在 `android/build.gradle.kts` 的 `allprojects.repositories` 首位声明该本地仓库 |
-| `AAPT2 ... Daemon #0: Daemon startup failed` | AGP 9.3.1 自带 x86_64 aapt2，aarch64 无法执行 | 跑 `bash /root/fix_aapt2.sh`（把缓存内 aapt2 jar 与 transform 目录里的二进制换成 arm64 版并清 transform） |
+| `Could not GET ... download.flutter.io/io/flutter/*.jar ... 522` | storage.flutter-io.cn 引擎 CDN 间歇 522 | 可自建本地 maven 镜像（`$HOME/flutter-maven-local`）；`android/build.gradle.kts` 会在该目录存在时自动启用，也可用 `-PqtFlutterMavenLocal=` 或 `QT_FLUTTER_MAVEN_LOCAL` 指定 |
+| `AAPT2 ... Daemon #0: Daemon startup failed` | AGP 9.3.1 自带 x86_64 aapt2，aarch64 无法执行 | 见 `android/setup_android_env.sh` 的 `replace_aapt2`（把缓存内 aapt2 jar 与 transform 目录里的二进制换成 arm64 版并清 transform） |
 | Release APK 里查不到 `AndroidManifest.xml`，`apksigner` 报 `Missing AndroidManifest.xml` | 替换进去的 arm64 aapt2 比 AGP 9.3.1 内置版旧，`optimizeReleaseResources` 用它产出的 APK 是坏的（debug 不走该任务，所以 debug 正常） | `gradle.properties` 加 `android.enableResourceOptimizations=false`（已加） |
-| `Target android_aot_release_android-arm64 failed: Failed to find .../android-arm64-release/linux-arm64/gen_snapshot` | Flutter 官方只发 x86_64 宿主的 gen_snapshot（flutter/flutter#152281，源码明写 TODO），aarch64 宿主却按 `linux-arm64` 找 | 跑 `bash /root/fix_gen_snapshot.sh`（为 android-*-release/profile 建 box64 wrapper） |
+| `Target android_aot_release_android-arm64 failed: Failed to find .../android-arm64-release/linux-arm64/gen_snapshot` | Flutter 官方只发 x86_64 宿主的 gen_snapshot（flutter/flutter#152281，源码明写 TODO），aarch64 宿主却按 `linux-arm64` 找 | 为 `android-*-release/profile` 的 `gen_snapshot` 建 box64 wrapper（参见第 10 节末尾说明） |
 | `AOT snapshotter exited with code -6`（SIGABRT） | 构建时 R8 + AOT 并发，手机内存吃紧被杀 | 重试即可（本机实测第二次成功） |
 | `llvm-objcopy.real: error: unknown argument '-o'` | NDK x86_64 工具在 box64 下参数解析受限；**release 的 strip 任务必踩**，debug 不踩 | 已把 `$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy` 改为 bash 兼容层：把 `-o OUT IN` 重写为 `IN OUT` 后 `exec box64 .../llvm-objcopy.real`。NDK 重装或清理后必须重建该脚本，否则 release 在 strip 阶段中断 |
 | 构建内存被系统杀 | 模板 `gradle.properties` 默认 `-Xmx8G`，手机仅 11G | 已改为 `-Xmx2048m`，勿调回 |
 
 ### 一次性修复脚本
 
-- `/root/fix_aapt2.sh` — 刷新 Gradle 缓存后 aapt2 又被还原时重跑
-- `/root/flutter-maven-local` — 引擎包本地仓库（debug 全套 + release 全套）
+- `android/setup_android_env.sh` 的 `replace_aapt2` 函数 — 刷新 Gradle 缓存后 aapt2 又被还原时重跑该步骤
+- `$HOME/flutter-maven-local` — 引擎包本地仓库（debug 全套 + release 全套），仅本机可选优化
 
 ### 首次构建产物实测（2026-12-16）
 
@@ -269,7 +269,7 @@ android/app/src/main/kotlin/com/qitongshebeihulian/abc/MainActivity.kt   499 行
 | 端口冲突不起服务 | 固定端口被占 | 启动失败在 +1..+20 内退避重试，全失败才报错 |
 | release strip 阶段 `objcopy unknown argument '-o'` | 见第 10 节 objcopy 行 | 重建 NDK objcopy bash 兼容层 |
 | 启动白闪 | 模板 LaunchTheme 是 Light + 白底 | `values/colors.xml` 定义 `qt_brand_bg`，styles 与 launch_background 全改品牌深底 |
-| 构建报 `Resource and asset merger: The file name must end with .xml or .png` | 在 `android/app/src/main/res/` 内就地生成的 `.bak_时间戳` 备份被 AGP 当资源扫描 | **res 目录内禁止放备份**，统一迁到工作区外 `/root/backup_ws/res_bak_<日期>/` 后再构建 |
+| 构建报 `Resource and asset merger: The file name must end with .xml or .png` | 在 `android/app/src/main/res/` 内就地生成的 `.bak_时间戳` 备份被 AGP 当资源扫描 | **res 目录内禁止放备份**，统一迁到工作区外（如 `$HOME/backup_ws/res_bak_<日期>/`）后再构建 |
 | 备份时 5 个 mipmap 同名 `ic_launcher.png.bak_*` 平铺到一个目录只剩 1 份（同名被覆盖） | 多目录同名文件摊平 mv | 备份务必**按原目录层级分目录存**（`res_bak_<日期>/mipmap-xxxhdpi/ic_launcher.png.orig_*`），否则丢了回滚兜底（本轮靠 `backup_20261216_0929_pre_qtlink/ws-src.tar.gz` 补回） |
 | 改了 Dart 代码 rebuild 后 APK 时间戳/md5 不变，疑似改动未进包 | Gradle 判 Flutter AOT 任务 UP-TO-DATE | 删除 `build/app/intermediates/flutter` + `build/app/outputs/flutter-apk` + `.dart_tool/flutter_build` 后重编；本轮清除后重编 md5 完全一致（4a92f1cc…），确认 AOT 输出可复现 |
 
@@ -285,4 +285,4 @@ android/app/src/main/kotlin/com/qitongshebeihulian/abc/MainActivity.kt   499 行
 ## 12. 变更记录
 
 - 2026-12-16：创建本指南；完成 Flutter + Android 环境初始化验收（Flutter 3.50.3 stable / Dart 3.14.3 / JDK17 / SDK 36 / arm64 aapt2 / box64 NDK）；升级构建链到 Gradle 9.5.0 + AGP 9.3.1 + Kotlin 2.4.20；建立 Flutter 引擎本地 maven 镜像；修复 aapt2 架构不匹配；接入正式签名（密钥文件在仓库外）；debug APK 构建通过
-- 2026-12-16：交付 v1.0.0「綦桐设备端到端组网」（qtlink）。完成 core 8 文件 / ui 6 文件 / 499 行 Kotlin 原生层 / Manifest 重写；包名改为 `com.qitongshebeihulian.abc`；`flutter analyze` 0 error 0 warning；`flutter test` 20 项全绿（11 单测 + 9 双服务 e2e）；release APK 175.7MB（arm64）签名 v2+v3 校验通过，落盘 `/storage/emulated/0/Download/綦桐组网-v1.0.0.apk`；新增品牌图标生成脚本 `tools/gen_icon.py`；启动页改品牌深底消除白闪；修复三处隐患（UDP 数据报 drain、后台返回前台 socket 探活重建、WiFi Direct peers 时序）
+- 2026-12-16：交付 v1.0.0「綦桐设备端到端组网」（qtlink）。完成 core 8 文件 / ui 6 文件 / 499 行 Kotlin 原生层 / Manifest 重写；包名改为 `com.qitongshebeihulian.abc`；`flutter analyze` 0 error 0 warning；`flutter test` 20 项全绿（11 单测 + 9 双服务 e2e）；release APK 175.7MB（arm64）签名 v2+v3 校验通过，产物落盘至设备下载目录；新增品牌图标生成脚本 `tools/gen_icon.py`；启动页改品牌深底消除白闪；修复三处隐患（UDP 数据报 drain、后台返回前台 socket 探活重建、WiFi Direct peers 时序）
