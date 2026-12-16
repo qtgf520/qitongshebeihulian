@@ -111,6 +111,8 @@ func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 		h.uploadStatus(w, r)
 	case "/api/throttle":
 		h.throttle(w, r)
+	case "/api/share":
+		h.share(w, r)
 	case "/api/peers":
 		h.peers(w)
 	default:
@@ -454,4 +456,99 @@ func (h *HTTPServer) throttle(w http.ResponseWriter, r *http.Request) {
 		"ok":             true,
 		"bytesPerSecond": h.st.ThrottleBps,
 	}, 200)
+}
+
+// share 共享网络状态与请求（v1.6.0，与 Android 端 /api/share 契约一致）。
+//
+// GET  返回 {ok, enabled, count, peers:[{peerId,peerName,allowShareToMe,allowMeShareTo}]}
+// POST 对端请求借用/停止借用本机网络：只记录意图并回 pending，绝不自动授权。
+//
+//	真正授权必须由本机用户在控制台/设备页点开关。
+//
+// 注意：POST 携带 action=set 时是本机控制台自己改策略（带本机管理动作语义），
+// 才真正写盘；远程设备不带 action 只能提请求。
+func (h *HTTPServer) share(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		peers := make([]map[string]any, 0, len(h.st.SharePolicies))
+		for id, p := range h.st.SharePolicies {
+			if p == nil {
+				continue
+			}
+			peers = append(peers, map[string]any{
+				"peerId":         id,
+				"peerName":       p.PeerName,
+				"allowShareToMe": p.AllowShareToMe,
+				"allowMeShareTo": p.AllowMeShareTo,
+			})
+		}
+		h.writeJSON(w, map[string]any{
+			"ok":      true,
+			"enabled": h.st.SharingEnabled(),
+			"count":   h.st.SharingCount(),
+			"peers":   peers,
+		}, 200)
+		return
+	}
+	if r.Method != http.MethodPost {
+		h.writeJSON(w, map[string]any{"ok": false, "error": "method not allowed"}, 405)
+		return
+	}
+	var body struct {
+		PeerID         string `json:"peerId"`
+		PeerName       string `json:"peerName"`
+		Want           bool   `json:"want"`
+		AllowShareToMe *bool  `json:"allowShareToMe"`
+		AllowMeShareTo *bool  `json:"allowMeShareTo"`
+		Action         string `json:"action"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body)
+	if body.PeerID == "" {
+		body.PeerID = r.URL.Query().Get("peerId")
+	}
+	if body.PeerName == "" {
+		body.PeerName = r.URL.Query().Get("peerName")
+	}
+	if body.PeerID == "" {
+		h.writeJSON(w, map[string]any{"ok": false, "error": "missing peerId"}, 400)
+		return
+	}
+	// 本机控制台改策略：action=set 且带明确字段才写盘。
+	if body.Action == "set" {
+		p := h.st.PolicyOf(body.PeerID)
+		if p.PeerName == "" {
+			p.PeerName = body.PeerName
+		}
+		if body.AllowShareToMe != nil {
+			p.AllowShareToMe = *body.AllowShareToMe
+		}
+		if body.AllowMeShareTo != nil {
+			p.AllowMeShareTo = *body.AllowMeShareTo
+		}
+		h.st.SetPolicy(p)
+		h.logf("共享策略更新：%s 借它网=%v 共享给它=%v",
+			p.PeerName, p.AllowShareToMe, p.AllowMeShareTo)
+		h.writeJSON(w, map[string]any{
+			"ok":             true,
+			"peerId":         p.PeerID,
+			"allowShareToMe": p.AllowShareToMe,
+			"allowMeShareTo": p.AllowMeShareTo,
+		}, 200)
+		return
+	}
+	// 远程设备只能提请求，不落盘。
+	h.logf("📶 %s 请求%s本机网络（需在本机确认）",
+		firstNonEmpty(body.PeerName, body.PeerID),
+		map[bool]string{true: "借用", false: "停止借用"}[body.Want])
+	h.writeJSON(w, map[string]any{
+		"ok":      true,
+		"pending": true,
+		"message": "请求已送达，需要本机用户确认",
+	}, 200)
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
 }

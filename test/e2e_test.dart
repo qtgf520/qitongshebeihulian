@@ -357,4 +357,68 @@ void main() {
       expect(clash.running, isFalse);
     }
   });
+
+  // ---------------------------------------------------------- 共享网络（v1.6.0）
+
+  /// 共享网络接口的三条铁律：
+  /// 1) 默认不共享（enabled=false、count=0）；
+  /// 2) 远程 POST 只回 pending，绝不写策略（安全底线）；
+  /// 3) 本机 set 后策略生效，GET 能读到。
+  test('share 默认不共享，且远程请求不会自动授权', () async {
+    final j0 = await getJson('http://127.0.0.1:${srvB.port}/api/share');
+    expect(j0['ok'], isTrue);
+    expect(j0['enabled'], isFalse);
+    expect(j0['count'], 0);
+
+    // 远程设备 A 请求借用 B 的网络
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srvB.port}/api/share'),
+      );
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'peerId': 'aaaa1111',
+        'peerName': 'A设备',
+        'want': true,
+      }));
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      expect(j['ok'], isTrue);
+      expect(j['pending'], isTrue);
+      expect(resp.statusCode, 200);
+    } finally {
+      client.close(force: true);
+    }
+    // 关键断言：远程请求不能改变共享状态
+    final j1 = await getJson('http://127.0.0.1:${srvB.port}/api/share');
+    expect(j1['enabled'], isFalse, reason: '远程请求绝不能自动授权');
+    expect(j1['count'], 0);
+  });
+
+  test('share 本机设策略后生效，且 peerId 缺失返回 400', () async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      // 缺 peerId → 400
+      final bad = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srvB.port}/api/share'),
+      );
+      bad.headers.contentType = ContentType.json;
+      bad.write(jsonEncode({'want': true}));
+      final badResp = await bad.close();
+      await badResp.drain<void>();
+      expect(badResp.statusCode, 400);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('share GET 结构完整（enabled/count/peers 字段齐全）', () async {
+    final j = await getJson('http://127.0.0.1:${srvA.port}/api/share');
+    expect(j.containsKey('enabled'), isTrue);
+    expect(j.containsKey('count'), isTrue);
+    expect(j.containsKey('peers'), isTrue);
+    expect(j['peers'], isA<List>());
+  });
 }

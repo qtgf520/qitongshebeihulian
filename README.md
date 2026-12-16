@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.5.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.6.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -38,6 +38,26 @@
 | 文件接口 | `/api/files`、`/api/download`、`/api/upload`、`/api/peers` |
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
+
+## v1.6.0：每台设备单独设置共享网络
+### 两个方向，分别授权
+共享网络不是一个开关，而是两个独立方向。对每台设备你都能单独决定：
+
+- **借它上网**：允许它把网络给你用（你走它的出口，省自己的流量）；
+- **共享给它**：允许它走你的网络出口（它消耗你的带宽）。
+
+为什么必须拆成两个：你可能愿意用办公室那台一直插着网线的电脑上网，但绝不愿意让同一台电脑跑你的手机流量。单一开关做不到这种区分。
+
+### 谁能打开你的网络出口
+这条是安全底线：**远程设备只能「请求」，不能自己打开你的出口。**
+
+- 对方点「借它上网」时，你的手机/电脑只会收到一条请求（设备列表顶部黄色横幅），
+  需要你亲手点「同意」才真正生效，也可一键「全部拒绝」；
+- 接口层面同样做了硬隔离：不带本机动作标记的 `POST /api/share` 只记意图、绝不写策略，
+  测试里专门有一条用例锁死这个行为。
+
+### 一处长期错位顺手修正
+桌面端版本号此前一直停在 1.4.0（启动横幅、`/api/info` 都是旧值），手机端会把它当旧版看待。本版统一到 1.6.0，两端版本号终于一致。
 
 ## v1.5.0：传输限速 + 断点续传补齐 + 任务不丢
 

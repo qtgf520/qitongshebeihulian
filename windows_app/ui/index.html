@@ -114,9 +114,13 @@ code{
       <button class="btn ghost" id="btn-scan" style="margin-left:auto;padding:6px 14px;font-size:13px">重新查找</button>
     </h2>
     <table>
-      <thead><tr><th style="width:34px"></th><th>设备</th><th>地址</th><th>机型</th><th>组网 IP</th><th>延迟</th></tr></thead>
-      <tbody id="peers"><tr><td colspan="6" class="muted">正在查找…</td></tr></tbody>
+      <thead><tr><th style="width:34px"></th><th>设备</th><th>地址</th><th>机型</th><th>组网 IP</th><th>延迟</th><th style="width:150px">网络共享</th></tr></thead>
+      <tbody id="peers"><tr><td colspan="7" class="muted">正在查找…</td></tr></tbody>
     </table>
+    <div class="muted" style="margin-top:10px;font-size:12.5px;line-height:1.7">
+      每台设备可单独设置：<b>借它上网</b>＝允许对方把网络给你用；<b>共享给它</b>＝允许对方走你的网络出口。
+      两个方向独立授权，随时可关。
+    </div>
   </div>
 
   <div class="card">
@@ -200,6 +204,17 @@ code{
   }
 
   var peers = [];
+  // shareMap：peerId → 该设备的共享策略（v1.6.0），与 /api/share 同步。
+  var shareMap = {};
+
+  function loadShare(){
+    return fetch("/api/share").then(function(r){ return r.json(); }).then(function(d){
+      if (!d || !d.ok) return;
+      var m = {};
+      (d.peers || []).forEach(function(p){ m[p.peerId] = p; });
+      shareMap = m;
+    }).catch(function(){});
+  }
 
   function loadMe(){
     fetch("/api/info").then(function(r){ return r.json(); }).then(function(d){
@@ -221,6 +236,9 @@ code{
         tb.innerHTML = '<tr><td colspan="6" class="muted">暂未发现设备。确认手机已打开 App 且在同一 WiFi，然后点「重新查找」。</td></tr>';
       } else {
         tb.innerHTML = peers.map(function(p, i){
+          var pol = shareMap[p.id] || {};
+          var toMe = pol.allowShareToMe === true;
+          var meTo = pol.allowMeShareTo === true;
           return "<tr>"
             + '<td><span class="dot ' + (p.online ? "on" : "off") + '"></span></td>'
             + "<td>" + esc(p.name || "未知") + "</td>"
@@ -228,6 +246,14 @@ code{
             + "<td>" + esc(p.model || p.platform || "—") + "</td>"
             + "<td><code>" + esc(p.meshIp || "—") + "</code></td>"
             + "<td>" + (p.rtt ? p.rtt + " ms" : "—") + "</td>"
+            + '<td style="white-space:nowrap">'
+            + '<label title="允许对方把网络给你用" style="margin-right:10px;cursor:pointer;font-size:12.5px">'
+            + '<input type="checkbox" data-share="toMe" data-peer="' + esc(p.id) + '"'
+            + (toMe ? " checked" : "") + (p.online ? "" : " disabled") + '> 借它上网</label>'
+            + '<label title="允许对方走你的网络出口" style="cursor:pointer;font-size:12.5px">'
+            + '<input type="checkbox" data-share="meTo" data-peer="' + esc(p.id) + '"'
+            + (meTo ? " checked" : "") + (p.online ? "" : " disabled") + '> 共享给它</label>'
+            + "</td>"
             + "</tr>";
         }).join("");
       }
@@ -441,7 +467,45 @@ code{
     }).catch(function(){});
   }
 
-  loadMe(); loadPeers(); loadFiles(); loadThrottle();
+  loadMe(); loadFiles(); loadThrottle();
+  // 先拉共享策略再渲染设备表，避免开关首帧显示为「全关」误导用户。
+  loadShare().then(loadPeers);
+
+  // 设备表格里的共享开关：事件委托（表格每次重绘，不能在节点上直接绑）。
+  el("peers").addEventListener("change", function(ev){
+    var t = ev.target;
+    if (!t || t.tagName !== "INPUT" || !t.getAttribute("data-share")) return;
+    var pid = t.getAttribute("data-peer") || "";
+    var which = t.getAttribute("data-share");
+    var on = t.checked === true;
+    var body = { action: "set", peerId: pid };
+    var pname = "";
+    for (var i = 0; i < peers.length; i++){
+      if (peers[i].id === pid){ pname = peers[i].name || ""; break; }
+    }
+    body.peerName = pname;
+    if (which === "toMe") body.allowShareToMe = on;
+    else body.allowMeShareTo = on;
+    if (which === "meTo" && on && pname){
+      if (!confirm("允许「" + pname + "」通过组网使用本机网络上网？它的流量会消耗你的带宽。")){
+        t.checked = false;
+        return;
+      }
+    }
+    fetch("/api/share", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function(r){ return r.json(); }).then(function(d){
+      if (d && d.ok){
+        log((which === "toMe" ? "借它上网" : "共享给它") + "：" + (pname || pid) + " → " + (on ? "开" : "关"));
+        loadShare();
+      } else {
+        log("设置共享策略失败", "err");
+        t.checked = !on;
+      }
+    }).catch(function(e){ log("设置共享策略失败：" + e, "err"); t.checked = !on; });
+  });
   // 限速选择：变更即写回本机配置，后续传输立即按新速率走。
   el("throttle").addEventListener("change", function(){
     var bps = parseInt(this.value, 10) || 0;
@@ -450,7 +514,7 @@ code{
       else { log("设置限速失败", "err"); }
     }).catch(function(e){ log("设置限速失败：" + e, "err"); });
   });
-  setInterval(loadPeers, 5000);
+  setInterval(function(){ loadShare().then(loadPeers); }, 5000);
   setInterval(loadFiles, 15000);
 })();
 </script>

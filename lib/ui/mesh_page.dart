@@ -301,20 +301,216 @@ class _MeshPageState extends State<MeshPage> {
     final peers = c.peers;
     return QtCard(
       padding: const EdgeInsets.symmetric(vertical: 6),
-      child: peers.isEmpty
-          ? QtEmpty(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // v1.6.0：待确认的共享网络请求置顶，避免用户进二级菜单才看到。
+          if (c.shareRequests.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
+              child: _shareRequestBanner(),
+            ),
+          if (peers.isEmpty)
+            QtEmpty(
               icon: Icons.devices_other,
               text: c.scanning ? '正在查找附近设备…' : '还没有发现其他设备',
               hint: '点上方「查找附近设备」，或确认两台设备连同一 WiFi',
             )
-          : Column(
-              children: peers.map((p) => _peerTile(p)).toList(growable: false),
-            ),
+          else
+            ...peers.map((p) => _peerTile(p)),
+        ],
+      ),
     );
+  }
+
+  /// 待确认的共享网络请求横幅（v1.6.0）。
+  ///
+  /// 安全底线：对端只能「请求」，同意动作必须本机用户亲手点，绝不自动授权。
+  Widget _shareRequestBanner() {
+    final reqs = c.shareRequests;
+    final entries = reqs.entries.toList(growable: false);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: QtColors.warning.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: QtColors.warning.withValues(alpha: 0.42)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.wifi_tethering, size: 16, color: QtColors.warning),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '${entries.length} 个共享网络请求待确认',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: QtColors.text,
+                  ),
+                ),
+              ),
+              GestureDetector(
+                onTap: () async {
+                  for (final e in entries) {
+                    await c.resolveShareRequest(e.key, accept: false);
+                  }
+                  await _toast('已全部拒绝');
+                },
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  child: Text(
+                    '全部拒绝',
+                    style: TextStyle(fontSize: 12, color: QtColors.textMuted),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ...entries.map((e) {
+            final name = _peerNameOf(e.key);
+            return Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '$name 请求${e.value ? "借用" : "停止借用"}本机网络',
+                      style: const TextStyle(fontSize: 12.5, color: QtColors.text),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      await c.resolveShareRequest(e.key, accept: false);
+                      await _toast('已拒绝 $name');
+                    },
+                    style: TextButton.styleFrom(
+                      foregroundColor: QtColors.textMuted,
+                      minimumSize: const Size(52, 30),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    child: const Text('拒绝', style: TextStyle(fontSize: 12)),
+                  ),
+                  FilledButton(
+                    onPressed: () async {
+                      await c.resolveShareRequest(e.key, accept: true);
+                      await _toast('已允许 $name 使用本机网络');
+                    },
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(52, 30),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    child: const Text('同意', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
+  String _peerNameOf(String peerId) {
+    for (final p in c.peers) {
+      if (p.id == peerId) return p.name;
+    }
+    return peerId;
+  }
+
+  /// 共享网络小开关（紧凑胶囊，直接嵌在设备卡片里）。
+  Widget _shareChip({
+    required String label,
+    required bool on,
+    required IconData icon,
+    required VoidCallback? onTap,
+  }) {
+    final enabled = onTap != null;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: on ? QtColors.cyan.withValues(alpha: 0.16) : QtColors.surfaceAlt,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: on
+                ? QtColors.cyan.withValues(alpha: 0.6)
+                : QtColors.textMuted.withValues(alpha: 0.28),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 12.5, color: on ? QtColors.cyan : QtColors.textMuted),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                color: on
+                    ? QtColors.cyan
+                    : (enabled ? QtColors.textMuted : QtColors.textMuted.withValues(alpha: 0.5)),
+                fontWeight: on ? FontWeight.w600 : FontWeight.normal,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 切换「借用对方网络」。
+  Future<void> _toggleShareToMe(Peer p) async {
+    final policy = c.sharePolicyOf(p.id);
+    final next = !policy.allowShareToMe;
+    await c.setAllowShareToMe(p.id, p.name, next);
+    await _toast(next ? '已允许借用 ${p.name} 的网络' : '已关闭借用 ${p.name} 的网络');
+  }
+
+  /// 切换「把本机网络给对方用」——开启前二次确认，防止误触变成别人热点。
+  Future<void> _toggleMeShareTo(Peer p) async {
+    final policy = c.sharePolicyOf(p.id);
+    final next = !policy.allowMeShareTo;
+    if (next) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: QtColors.surface,
+          title: const Text('共享本机网络', style: TextStyle(fontSize: 16)),
+          content: Text(
+            '允许「${p.name}」通过组网使用本机网络上网？\n\n'
+            '它的流量会消耗你的数据/WiFi 带宽。可随时关闭。',
+            style: const TextStyle(fontSize: 13.5, height: 1.5),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('允许'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    await c.setAllowMeShareTo(p.id, p.name, next);
+    await _toast(next ? '已允许 ${p.name} 使用本机网络' : '已禁止 ${p.name} 使用本机网络');
   }
 
   Widget _peerTile(Peer p) {
     final online = p.online;
+    final policy = c.sharePolicyOf(p.id);
+    final pending = c.shareRequests.containsKey(p.id);
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       leading: Stack(
@@ -401,6 +597,39 @@ class _MeshPageState extends State<MeshPage> {
               if (p.online && p.fileCount > 0) '${p.fileCount} 个文件',
             ].join(' · '),
             style: const TextStyle(fontSize: 11, color: QtColors.textMuted),
+          ),
+          const SizedBox(height: 6),
+          // v1.6.0：每设备可单独设置是否共享网络（双向独立授权）。
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _shareChip(
+                label: policy.allowShareToMe ? '已借它网' : '借它上网',
+                on: policy.allowShareToMe,
+                icon: Icons.download_rounded,
+                onTap: online ? () => _toggleShareToMe(p) : null,
+              ),
+              _shareChip(
+                label: policy.allowMeShareTo ? '已共享给它' : '共享给它',
+                on: policy.allowMeShareTo,
+                icon: Icons.wifi_tethering,
+                onTap: online ? () => _toggleMeShareTo(p) : null,
+              ),
+              if (pending)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: QtColors.warning.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Text(
+                    '待确认',
+                    style: TextStyle(fontSize: 11, color: QtColors.warning),
+                  ),
+                ),
+            ],
           ),
         ],
       ),

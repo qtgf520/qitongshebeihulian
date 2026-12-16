@@ -39,9 +39,35 @@ type Store struct {
 	//
 	// 与手机端 advanced.json 的 throttleBps 同一语义，方便用户两端看到一致的数值。
 	ThrottleBps int64 `json:"throttleBps"`
+
+	// SharePolicies 每台设备独立的网络共享策略（v1.6.0）。
+	//
+	// 与手机端 advanced.json 的 sharePolicies 同构：
+	// key 是对端设备 ID，value 是双向授权。
+	SharePolicies map[string]*SharePolicy `json:"sharePolicies"`
 }
 
-const appVersion = "1.4.0"
+// SharePolicy 单台设备的网络共享授权（双向）。
+//
+// AllowShareToMe：允许对端把网络共享给我（我走它的出口）。
+// AllowMeShareTo：允许对端使用我的网络出口（它走我的网络）。
+// 两个方向独立授权，因为「借网」和「给网」是两种完全不同的信任。
+type SharePolicy struct {
+	PeerID         string `json:"peerId"`
+	PeerName       string `json:"peerName"`
+	AllowShareToMe bool   `json:"allowShareToMe"`
+	AllowMeShareTo bool   `json:"allowMeShareTo"`
+}
+
+// AnyEnabled 是否至少一个方向开启。
+func (p *SharePolicy) AnyEnabled() bool {
+	if p == nil {
+		return false
+	}
+	return p.AllowShareToMe || p.AllowMeShareTo
+}
+
+const appVersion = "1.6.0"
 
 // sanitizeName 与 Android 端 LocalStore.sanitizeName 保持同一套规则，
 // 保证两端对「非法文件名」的处理完全一致，不会出现一端能存另一端拒收。
@@ -127,25 +153,48 @@ func (s *Store) identPath() string { return filepath.Join(s.Root, "identity.json
 // cfgPath 限速等运行配置的落盘位置（与手机端 advanced.json 对应）。
 func (s *Store) cfgPath() string { return filepath.Join(s.Root, "advanced.json") }
 
-// loadCfg 读取限速配置；文件缺失/损坏时保持默认（不限速）。
+// cfgFile 是 advanced.json 的落盘结构（与手机端同文件名、同键名）。
+//
+// SharePolicies 用 omitempty，读不到就不覆盖内存里的授权，避免旧配置把授权抹掉。
+type cfgFile struct {
+	ThrottleBps   int64                   `json:"throttleBps"`
+	SharePolicies map[string]*SharePolicy `json:"sharePolicies,omitempty"`
+}
+
+// loadCfg 读取限速/共享策略配置；文件缺失/损坏时保持默认（不限速、无授权）。
 func (s *Store) loadCfg() {
 	raw, err := os.ReadFile(s.cfgPath())
 	if err != nil {
 		return
 	}
-	var v struct {
-		ThrottleBps int64 `json:"throttleBps"`
+	var v cfgFile
+	if json.Unmarshal(raw, &v) != nil {
+		return
 	}
-	if json.Unmarshal(raw, &v) == nil && v.ThrottleBps >= 0 {
+	if v.ThrottleBps >= 0 {
 		s.ThrottleBps = v.ThrottleBps
+	}
+	if len(v.SharePolicies) > 0 {
+		clean := make(map[string]*SharePolicy, len(v.SharePolicies))
+		for k, p := range v.SharePolicies {
+			if p == nil {
+				continue
+			}
+			if p.PeerID == "" {
+				p.PeerID = k
+			}
+			clean[k] = p
+		}
+		s.SharePolicies = clean
 	}
 }
 
-// saveCfg 写限速配置（先写 .part 再改名，避免半截文件）。
+// saveCfg 写配置（先写 .part 再改名，避免半截文件）。
 func (s *Store) saveCfg() {
-	raw, err := json.MarshalIndent(struct {
-		ThrottleBps int64 `json:"throttleBps"`
-	}{s.ThrottleBps}, "", "  ")
+	raw, err := json.MarshalIndent(cfgFile{
+		ThrottleBps:   s.ThrottleBps,
+		SharePolicies: s.SharePolicies,
+	}, "", "  ")
 	if err != nil {
 		return
 	}
@@ -161,6 +210,49 @@ func currentThrottleBps() int64 {
 		return 0
 	}
 	return store.ThrottleBps
+}
+
+// PolicyOf 取某台设备的共享策略；无记录时返回临时空策略（不落盘）。
+func (s *Store) PolicyOf(peerID string) *SharePolicy {
+	if s.SharePolicies != nil {
+		if p, ok := s.SharePolicies[peerID]; ok && p != nil {
+			return p
+		}
+	}
+	return &SharePolicy{PeerID: peerID}
+}
+
+// SetPolicy 写入一台设备的共享策略并落盘。
+func (s *Store) SetPolicy(p *SharePolicy) {
+	if p == nil || p.PeerID == "" {
+		return
+	}
+	if s.SharePolicies == nil {
+		s.SharePolicies = make(map[string]*SharePolicy)
+	}
+	s.SharePolicies[p.PeerID] = p
+	s.saveCfg()
+}
+
+// SharingEnabled 本机是否正在对外共享网络（任一设备被授权即算开启）。
+func (s *Store) SharingEnabled() bool {
+	for _, p := range s.SharePolicies {
+		if p != nil && p.AllowMeShareTo {
+			return true
+		}
+	}
+	return false
+}
+
+// SharingCount 被授权使用本机网络的设备数。
+func (s *Store) SharingCount() int {
+	n := 0
+	for _, p := range s.SharePolicies {
+		if p != nil && p.AllowMeShareTo {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Store) load() {

@@ -21,6 +21,8 @@ class QtHttpServer {
     required this.filePathOf,
     required this.onIncomingFile,
     this.version = '1.0.0',
+    this.shareStateOf,
+    this.onSharePolicySet,
   });
 
   static const protocolRev = 1;
@@ -33,6 +35,18 @@ class QtHttpServer {
 
   /// 收到对端上传的文件后回调（name, size）。
   final void Function(String name, int size)? onIncomingFile;
+
+  /// 本机的共享网络状态（供 /api/share 暴露给对方判断「能不能用你的网」）。
+  ///
+  /// 返回 map：{enabled: bool, count: int}。为 null 时接口按不支持处理。
+  final Map<String, dynamic> Function()? shareStateOf;
+
+  /// 对端请求开启/关闭共享（POST /api/share）时的回调。
+  ///
+  /// 安全设计：**对端不能直接给自己授权**。这个回调只记录「谁在请求」，
+  /// 真正的授权必须由本机用户在 UI 上点开关——避免任意设备远程打开你的热点。
+  final void Function(String peerId, String peerName, bool wantShared)?
+      onSharePolicySet;
 
   final String version;
 
@@ -112,6 +126,8 @@ class QtHttpServer {
           return await _upload(req);
         case '/api/upload-status':
           return await _uploadStatus(req);
+        case '/api/share':
+          return await _share(req);
         case '/api/peers':
           return await _peers(req);
         default:
@@ -393,6 +409,52 @@ class QtHttpServer {
       'size': partSize,
       'finalized': await finalFile.exists(),
       'target': safe,
+    });
+  }
+
+  /// 共享网络状态查询 / 请求（v1.6.0）。
+  ///
+  /// GET 返回本机当前是否在对外共享、授权了几台设备；
+  /// POST 是**对端发起的请求**，只记录意图并向本机用户提示，
+  /// 绝不直接授权——远程设备不能自己打开你的网络出口。
+  Future<void> _share(HttpRequest req) async {
+    if (req.method == 'GET') {
+      final st = shareStateOf?.call() ??
+          <String, dynamic>{'enabled': false, 'count': 0, 'peers': const []};
+      return _json(req, {
+        'ok': true,
+        'enabled': false,
+        'count': 0,
+        'peers': const <Map<String, dynamic>>[],
+        ...st,
+      });
+    }
+    // POST：读取请求体（容错，客户端可能不带 body）
+    var body = <String, dynamic>{};
+    try {
+      final raw = await utf8.decoder.bind(req).join();
+      if (raw.trim().isNotEmpty) {
+        final d = jsonDecode(raw);
+        if (d is Map) body = d.map((k, v) => MapEntry(k.toString(), v));
+      }
+    } catch (_) {}
+    final peerId = (body['peerId'] ?? req.uri.queryParameters['peerId'] ?? '')
+        .toString()
+        .trim();
+    final peerName =
+        (body['peerName'] ?? req.uri.queryParameters['peerName'] ?? '')
+            .toString()
+            .trim();
+    final want =
+        body['want'] == true || req.uri.queryParameters['want'] == '1';
+    if (peerId.isEmpty) {
+      return _json(req, {'ok': false, 'error': 'missing peerId'}, 400);
+    }
+    onSharePolicySet?.call(peerId, peerName, want);
+    return _json(req, {
+      'ok': true,
+      'pending': true,
+      'message': '请求已送达，需要本机用户确认',
     });
   }
 

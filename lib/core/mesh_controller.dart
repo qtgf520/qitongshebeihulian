@@ -41,6 +41,21 @@ class MeshController extends ChangeNotifier {
     filePathOf: (name) => store.fileInShared(name),
     onIncomingFile: _onIncomingFile,
     version: appVersion,
+    shareStateOf: () => <String, dynamic>{
+      'enabled': netSharingActive,
+      'count': netSharingCount,
+      // peers 字段与 Windows 端 /api/share 严格同构，
+      // 便于任意一端（含 Web 控制台、第三方脚本）统一消费。
+      'peers': sharePolicies
+          .map((p) => <String, dynamic>{
+                'peerId': p.peerId,
+                'peerName': p.peerName,
+                'allowShareToMe': p.allowShareToMe,
+                'allowMeShareTo': p.allowMeShareTo,
+              })
+          .toList(growable: false),
+    },
+    onSharePolicySet: _onShareRequest,
   );
 
   late final DiscoveryService _discovery = DiscoveryService(
@@ -49,7 +64,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.5.0';
+  static const String appVersion = '1.6.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -616,6 +631,83 @@ class MeshController extends ChangeNotifier {
     if (changed) _notify();
     // 每 4 秒的巡检顺带同步通知栏文案（内部已节流 3 秒 + 内容去重）。
     unawaited(_syncNotification());
+  }
+
+  // ------------------------------------------------------- 共享网络策略（v1.6.0）
+
+  /// 某台设备的共享网络策略。
+  PeerSharePolicy sharePolicyOf(String peerId) => store.policyOf(peerId);
+
+  /// 全部已配置的策略（UI 列表用）。
+  List<PeerSharePolicy> get sharePolicies =>
+      store.sharePolicies.values.toList(growable: false);
+
+  /// 允许对端共享网络给我（我走它的出口）。
+  Future<void> setAllowShareToMe(String peerId, String peerName, bool v) async {
+    final p = store.policyOf(peerId)
+      ..peerName = peerName
+      ..allowShareToMe = v;
+    await store.setPolicy(p);
+    final idx = _peers.indexWhere((e) => e.id == peerId);
+    if (idx >= 0) _peers[idx].sharedNet = v;
+    logs.info(v ? '已允许 ${peerName.isEmpty ? peerId : peerName} 共享网络给本机' : '已关闭对方共享网络');
+    _statusText = v ? '已允许借用对方网络' : '已关闭借用对方网络';
+    _notify();
+  }
+
+  /// 允许我把网络共享给对端（它走我的出口）。
+  Future<void> setAllowMeShareTo(String peerId, String peerName, bool v) async {
+    final p = store.policyOf(peerId)
+      ..peerName = peerName
+      ..allowMeShareTo = v;
+    await store.setPolicy(p);
+    logs.info(v ? '已允许 ${peerName.isEmpty ? peerId : peerName} 使用本机网络' : '已禁止对方使用本机网络');
+    _statusText = v ? '已允许共享本机网络' : '已关闭共享本机网络';
+    _notify();
+  }
+
+  /// 本机是否正在对外共享网络（任一设备被授权即算开启）。
+  ///
+  /// 供通知栏与首页状态显示：用户一眼能看出「我现在是不是在给别人当热点」。
+  bool get netSharingActive =>
+      store.sharePolicies.values.any((p) => p.allowMeShareTo);
+
+  /// 被授权使用本机网络的设备数。
+  int get netSharingCount =>
+      store.sharePolicies.values.where((p) => p.allowMeShareTo).length;
+
+  /// 对端通过 POST /api/share 请求借用本机网络。
+  ///
+  /// 只记录 + 提示，不自动授权。授权动作必须由本机用户在设备页点开关，
+  /// 这样「谁能用我的网」始终由手机持有者掌握，不会被远端悄悄打开。
+  void _onShareRequest(String peerId, String peerName, bool want) {
+    final name = peerName.isEmpty ? peerId : peerName;
+    logs.info('📶 $name 请求${want ? '借用' : '停止借用'}本机网络（需在设备页确认）');
+    _shareRequests[peerId] = want;
+    _statusText = '$name 请求共享网络，请到设备页确认';
+    _notify();
+  }
+
+  /// 待确认的共享请求（peerId → want），设备页据此显示「同意/拒绝」。
+  final Map<String, bool> _shareRequests = <String, bool>{};
+
+  Map<String, bool> get shareRequests => Map.unmodifiable(_shareRequests);
+
+  /// 处理待确认请求：同意则写入策略，拒绝则仅清除。
+  Future<void> resolveShareRequest(String peerId, {required bool accept}) async {
+    final want = _shareRequests.remove(peerId);
+    if (want == null) return;
+    if (accept) {
+      final p = _peers.firstWhere(
+        (e) => e.id == peerId,
+        orElse: () => Peer(id: peerId, name: peerId, ip: '', port: 0),
+      );
+      // 对端想借我的网 → 写 allowMeShareTo。
+      await setAllowMeShareTo(peerId, p.name, want);
+    } else {
+      logs.info('已拒绝 $peerId 的共享请求');
+      _notify();
+    }
   }
 
   // ------------------------------------------------------- 探活 / 主动查找
