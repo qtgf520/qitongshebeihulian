@@ -94,6 +94,23 @@
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+        <!-- 控制中心磁贴：下拉快捷开关里的「组网启停」按钮 -->
+        <service
+            android:name=".MeshTileService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="綦桐组网"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+        </service>
     </application>
 
     <queries>

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../core/mesh_controller.dart';
 import '../core/theme.dart';
 import 'advanced_sections.dart';
+import 'system_sections.dart';
 import 'widgets.dart';
 
 /// 设置页：设备名、端口、服务状态、系统信息。
@@ -127,6 +128,7 @@ class _SettingsPageState extends State<SettingsPage> {
             const ForwardSection(),
             const QtSectionTitle('后台运行'),
             const KeepAliveSection(),
+            const SystemSection(),
             const QtSectionTitle('本机地址'),
             QtCard(
               child: Column(

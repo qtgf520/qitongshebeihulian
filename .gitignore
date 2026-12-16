@@ -68,3 +68,7 @@ android/.gradle/
 # Android local SDK paths (machine-specific, never commit)
 android/local.properties
 *.bak2_*
+
+# windows_app 编译产物不入库（源码可编译，产物随 Release 分发）
+windows_app/*.exe
+windows_app/qtlink-linux

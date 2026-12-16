@@ -26,7 +26,13 @@ class MeshForegroundService : Service() {
 
     companion object {
         private const val TAG = "QtMeshFgs"
-        private const val CHANNEL_ID = "qtlink_mesh"
+
+        /** 极简状态栏渠道 ID（IMPORTANCE_MIN，只在顶部亮图标不占位）。 */
+        const val CHANNEL_ID = "qtlink_mesh_min"
+
+        /** 旧渠道 ID（v1.2.0 及更早使用，保留供权限审计读取用户设置）。 */
+        const val CHANNEL_ID_LEGACY = "qtlink_mesh"
+
         private const val CHANNEL_NAME = "组网服务"
         private const val NOTIF_ID = 0x9C71
         private const val WAKE_LOCK_TAG = "qtlink:mesh"
@@ -68,6 +74,65 @@ class MeshForegroundService : Service() {
                 Log.w(TAG, "stop failed: ${t.message}")
             }
         }
+
+        /**
+         * 构建常驻通知（静态方法，服务本体 / TileService / MainActivity 共用一套）。
+         *
+         * 对应用户诉求「像 WiFi 图标那样在通知栏顶部显示，不用只看到它亮着就行」：
+         * - setSilent(true) + setOnlyAlertOnce + setShowWhen(false)：绝不发声/震动/显示时间戳；
+         * - IMPORTANCE_MIN 渠道 + PRIORITY_MIN：只在状态栏常亮一个小图标，不占通知栏空间；
+         * - setForegroundServiceBehavior(IMMEDIATE)：Android 12+ 立即显示，
+         *   避免通知延迟 10 秒才出现导致用户以为「没在跑」；
+         * - 小图标用系统内置图标，无自定义资源依赖，任何机型都能渲染。
+         */
+        fun buildNotification(ctx: Context, text: String): Notification {
+            val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)
+            val pi = if (launch != null) {
+                PendingIntent.getActivity(
+                    ctx,
+                    0,
+                    launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            } else {
+                null
+            }
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(ctx, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(ctx)
+            }
+            builder
+                .setContentTitle("綦桐组网")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setPriority(Notification.PRIORITY_MIN)
+                .setVisibility(Notification.VISIBILITY_SECRET)
+                .setCategory(Notification.CATEGORY_SERVICE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            }
+            // 平台 Notification.Builder 无 setSilent()（那是 androidx 的 Compat 方法）。
+            // IMPORTANCE_MIN 渠道本身已静音，这里统一清掉声音/震动默认值兜底。
+            @Suppress("DEPRECATION")
+            builder.setDefaults(0)
+            if (pi != null) builder.setContentIntent(pi)
+            return builder.build()
+        }
+
+        /** 刷新通知文案（服务未跑时静默忽略，绝不抛异常）。 */
+        fun updateText(ctx: Context, text: String) {
+            if (!running) return
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIF_ID, buildNotification(ctx, text))
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -84,14 +149,16 @@ class MeshForegroundService : Service() {
                 running = false
                 stopForeground(true)
                 stopSelf()
+                MeshTileService.requestUpdate(applicationContext)
                 return START_NOT_STICKY
             }
             else -> {
                 // Android 12+ 起 startForeground 必须在极短时间内调用，
                 // 且前台服务类型要与 manifest 声明一致（connectedDevice 已声明）。
-                startForeground(NOTIF_ID, buildNotification("组网服务运行中"))
+                startForeground(NOTIF_ID, buildNotification(applicationContext, "组网服务运行中"))
                 running = true
                 if (wakeLockEnabled) acquireWakeLock()
+                MeshTileService.requestUpdate(applicationContext)
             }
         }
         // START_STICKY：进程被系统杀掉后自动重建，这是非系统 App 能达到的最强保活。
@@ -115,6 +182,7 @@ class MeshForegroundService : Service() {
     override fun onDestroy() {
         releaseWakeLock()
         running = false
+        MeshTileService.requestUpdate(applicationContext)
         super.onDestroy()
     }
 
@@ -124,50 +192,26 @@ class MeshForegroundService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                CHANNEL_NAME,
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "设备互通后台服务"
-                setShowBadge(false)
-                enableLights(false)
-                enableVibration(false)
+
+            // IMPORTANCE_MIN：不响铃、不弹横幅、不进锁屏，只在状态栏永恒亮一个图标。
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                val ch = NotificationChannel(
+                    CHANNEL_ID,
+                    CHANNEL_NAME,
+                    NotificationManager.IMPORTANCE_MIN,
+                ).apply {
+                    description = "只在状态栏显示组网运行图标"
+                    setShowBadge(false)
+                    enableLights(false)
+                    enableVibration(false)
+                    setSound(null, null)
+                    lockscreenVisibility = Notification.VISIBILITY_SECRET
+                }
+                nm.createNotificationChannel(ch)
             }
-            nm.createNotificationChannel(ch)
         } catch (t: Throwable) {
             Log.w(TAG, "channel failed: ${t.message}")
         }
-    }
-
-    private fun buildNotification(text: String): Notification {
-        val launch = packageManager.getLaunchIntentForPackage(packageName)
-        val pi = if (launch != null) {
-            PendingIntent.getActivity(
-                this,
-                0,
-                launch,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        } else {
-            null
-        }
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        builder
-            .setContentTitle("綦桐组网")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-        if (pi != null) builder.setContentIntent(pi)
-        return builder.build()
     }
 
     // -------------------------------------------------------------- 唤醒锁

@@ -3,6 +3,8 @@ package com.qitongshebeihulian.abc
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -39,6 +41,9 @@ class MainActivity : FlutterActivity() {
         private const val REQ_PICK_FILES = 10021
         private const val REQ_PERMISSIONS = 10022
         private const val REQ_BLE_PERMISSIONS = 10023
+        private const val REQ_CORE_PERMISSIONS = 10024
+        private const val REQ_PICK_DIR = 10025
+        private const val PREF_HIDE_RECENTS = "hide_from_recents"
     }
 
     private val io = Executors.newSingleThreadExecutor()
@@ -66,12 +71,69 @@ class MainActivity : FlutterActivity() {
     /// BLE 扫描到的最近对端（滚动保留最多 64 条）。
     private val lastBlePeers = java.util.concurrent.CopyOnWriteArrayList<Map<String, Any?>>()
 
+    /// 网络变化监听器：WiFi 断开/重连/切网段时通知 Dart 重建 socket。
+    /// 它解决「断开 WiFi 后组网瘫痪、重连也不恢复」的根因（僵尸 socket）。
+    private var netWatcher: NetworkWatcher? = null
+
+    /// Dart 侧注册的回调（网络变化事件经此回传）。
+    private var networkEventSink: MethodChannel.Result? = null
+
+    /// 最近一次网络事件（Dart 轮询兜底，避免回调丢失）。
+    @Volatile
+    private var lastNetworkEvent: Map<String, Any?>? = null
+
+    /// SAF 共享目录选择结果回调。
+    private var pendingDirResult: MethodChannel.Result? = null
+
+    /// 追加的共享目录（用户通过 SAF 授权的外部文件夹，持久化 URI）。
+    private val extraSharedDirs = ArrayList<String>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         try {
             p2pManager = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
             p2pChannel = p2pManager?.initialize(this, mainLooper) { }
             registerP2pReceiver()
+        } catch (_: Throwable) {
+        }
+        // 隐藏多任务：用户开关开启时，从最近任务列表移除本 App。
+        try {
+            loadExtraDirs()
+            if (prefs().getBoolean(PREF_HIDE_RECENTS, false)) {
+                applyHideFromRecents(true)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * 应用 / 撤销「从最近任务列表隐藏」。
+     *
+     * excludeFromRecents 无运行时公开开关，
+     * 可靠做法是遍历 ActivityManager.appTasks 调 setExcludeFromRecents(hide)（API 21+）。
+     */
+    private fun applyHideFromRecents(hide: Boolean) {
+        try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+            // TaskDescription 的 excludeFromRecents 没有公开 setter，
+            // 只能按字段名反射；失败也不致命（只是列表里还能看到图标）。
+            @Suppress("DEPRECATION")
+            val td = ActivityManager.TaskDescription("綦桐组网")
+            try {
+                val f = ActivityManager.TaskDescription::class.java
+                    .getDeclaredField("mExcludeFromRecents")
+                f.isAccessible = true
+                f.setBoolean(td, hide)
+            } catch (_: Throwable) {
+            }
+            for (task in am.appTasks) {
+                try {
+                    // 公开 API 只有 setExcludeFromRecents（API 21+）；
+                    // 反射改 TaskDescription.mExcludeFromRecents 对已存在任务无效，只保留作兼容兜底。
+                    task.setExcludeFromRecents(hide)
+                } catch (_: Throwable) {
+                }
+            }
         } catch (_: Throwable) {
         }
     }
@@ -200,6 +262,75 @@ class MainActivity : FlutterActivity() {
                         val peers = ArrayList<Map<String, Any?>>(lastBlePeers)
                         lastBlePeers.clear()
                         result.success(mapOf("messages" to msgs, "peers" to peers))
+                    }
+                    // ---------------------------------------------- 网络变化监听
+                    "networkWatchStart" -> result.success(startNetworkWatch())
+                    "networkWatchStop" -> {
+                        netWatcher?.stop()
+                        netWatcher = null
+                        result.success(true)
+                    }
+                    "networkSnapshot" -> result.success(
+                        netWatcher?.snapshot() ?: mapOf("connected" to false)
+                    )
+                    "networkPoll" -> {
+                        // 轮询兜底：把最近一次事件交出去后清空，避免重复处理。
+                        val ev = lastNetworkEvent
+                        lastNetworkEvent = null
+                        result.success(ev)
+                    }
+                    // ---------------------------------------------- 权限一站式引导
+                    "permissionAudit" -> result.success(permissionAudit())
+                    "requestCorePermissions" -> requestCorePermissions(result)
+                    "openAppSettings" -> {
+                        result.success(openAppSettingsPage())
+                    }
+                    "openNotificationSettings" -> {
+                        result.success(openNotificationSettingsPage())
+                    }
+                    // ---------------------------------------------- 隐藏多任务
+                    "setHideFromRecents" -> {
+                        val hide = call.argument<Boolean>("hide") ?: false
+                        prefs().edit().putBoolean(PREF_HIDE_RECENTS, hide).apply()
+                        applyHideFromRecents(hide)
+                        result.success(true)
+                    }
+                    "getHideFromRecents" -> result.success(
+                        prefs().getBoolean(PREF_HIDE_RECENTS, false)
+                    )
+                    // ---------------------------------------------- 外部共享目录
+                    "pickShareDir" -> pickShareDir(result)
+                    "listExtraSharedDirs" -> result.success(ArrayList(extraSharedDirs))
+                    "clearExtraSharedDirs" -> {
+                        for (u in extraSharedDirs) {
+                            try {
+                                contentResolver.releasePersistableUriPermission(
+                                    Uri.parse(u),
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                                )
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        extraSharedDirs.clear()
+                        persistExtraDirs()
+                        result.success(true)
+                    }
+                    // ---------------------------------------------- 控制中心磁贴
+                    "syncTile" -> {
+                        try {
+                            MeshTileService.requestUpdate(applicationContext)
+                        } catch (_: Throwable) {
+                        }
+                        result.success(true)
+                    }
+                    "updateNotification" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        try {
+                            MeshForegroundService.updateText(applicationContext, text)
+                            result.success(true)
+                        } catch (_: Throwable) {
+                            result.success(false)
+                        }
                     }
                     else -> result.notImplemented()
                 }
@@ -460,6 +591,215 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // -------------------------------------------------------------- 网络变化监听
+
+    /**
+     * 启动网络变化监听：原生 NetworkCallback → 缓存 + 回传 Dart。
+     *
+     * 为什么同时保留「回调 + 轮询」两条路：
+     * Dart 侧 MethodChannel 只有 invokeMethod 方向，原生无法主动调用 Dart
+     * （除非另建 channel 并保存 sink）。这里用「事件缓存 + Dart 定时 poll」
+     * 的方式，实现简单且绝不丢事件；回调路径留给将来接 EventChannel。
+     */
+    private fun startNetworkWatch(): Boolean {
+        try {
+            netWatcher?.stop()
+            val w = NetworkWatcher(applicationContext) { ev ->
+                lastNetworkEvent = ev
+            }
+            if (!w.start()) return false
+            netWatcher = w
+            return true
+        } catch (_: Throwable) {
+            return false
+        }
+    }
+
+    // -------------------------------------------------------------- 权限一站式
+
+    /**
+     * 权限审计：一次性返回所有关键权限状态，供 App 首启引导页渲染。
+     *
+     * 只报告状态、不弹窗，避免冷启动连续弹窗把用户吓跑；
+     * 具体申请由 Dart 侧按“必要性 + 说明文案”分批发起。
+     */
+    private fun permissionAudit(): Map<String, Any?> {
+        val out = HashMap<String, Any?>()
+        fun granted(p: String): Boolean =
+            checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+        // 通知权限（Android 13+ 才有，旧系统视为已授予）
+        out["notification"] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            granted(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            true
+        }
+        out["notificationRequired"] = true
+
+        // 附近设备（WiFi 直连需要）：13+ NEARBY_WIFI_DEVICES，12- 定位
+        out["nearby"] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            granted(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            granted(Manifest.permission.ACCESS_FINE_LOCATION)
+        } else {
+            true
+        }
+        out["nearbyRequired"] = true
+
+        // 蓝牙三项（12+）
+        out["bluetooth"] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            granted(Manifest.permission.BLUETOOTH_SCAN) &&
+                granted(Manifest.permission.BLUETOOTH_CONNECT) &&
+                granted(Manifest.permission.BLUETOOTH_ADVERTISE)
+        } else {
+            true
+        }
+        out["bluetoothRequired"] = true
+
+        // 存储读权限（旧系统抓取共享目录列表用）
+        out["storage"] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            true // 13+ 走 SAF/MediaStore，无需该权限
+        } else {
+            granted(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        out["storageRequired"] = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+
+        // 电池优化白名单：不进白名单国产 ROM 会杀后台
+        out["battery"] = isIgnoringBattery()
+        out["batteryRequired"] = true
+
+        // 通知渠道是否被用户关闭（重要：关了前台服务通知就看不见图标）
+        var notifChannelOn = true
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = nm.getNotificationChannel(MeshForegroundService.CHANNEL_ID)
+            notifChannelOn = ch == null || ch.importance != NotificationManager.IMPORTANCE_NONE
+        } catch (_: Throwable) {
+        }
+        out["notificationChannelOn"] = notifChannelOn
+
+        // 前台服务是否在跑
+        out["foregroundRunning"] = MeshForegroundService.running
+
+        out["sdkInt"] = Build.VERSION.SDK_INT
+        return out
+    }
+
+    /**
+     * 一次性申请全部核心运行时权限（首启引导用）。
+     *
+     * 设计取舍：不做「逐项弹」而是「一次弹全部」——
+     * 用户在同一屏看到完整的系统授权列表，比被连续打断 4 次体验好得多，
+     * 也符合用户「启动 APP 时把所有权限都获取完毕」的明确要求。
+     */
+    private fun requestCorePermissions(result: MethodChannel.Result) {
+        val perms = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        val need = perms.distinct().filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (need.isEmpty()) {
+            result.success(true)
+            return
+        }
+        pendingPermResult?.success(false)
+        pendingPermResult = result
+        try {
+            requestPermissions(need.toTypedArray(), REQ_CORE_PERMISSIONS)
+        } catch (_: Throwable) {
+            pendingPermResult = null
+            result.success(false)
+        }
+    }
+
+    private fun openAppSettingsPage(): Boolean {
+        return try {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            )
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun openNotificationSettingsPage(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                        putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+                    }
+                )
+            } else {
+                openAppSettingsPage()
+            }
+            true
+        } catch (_: Throwable) {
+            openAppSettingsPage()
+        }
+    }
+
+    // ------------------------------------------------------------ 外部共享目录
+
+    /**
+     * 让用户通过 SAF 选一个外部文件夹加入共享。
+     *
+     * 为什么用 SAF 而不是 MANAGE_EXTERNAL_STORAGE：
+     * 后者要用户跳到设置页手动开「所有文件访问」，审核风险高、引导链长；
+     * SAF 的 takePersistableUriPermission 一次授权长期有效，合规且稳。
+     */
+    private fun pickShareDir(result: MethodChannel.Result) {
+        pendingDirResult?.success(emptyList<String>())
+        pendingDirResult = result
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                )
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_PICK_DIR)
+        } catch (_: Throwable) {
+            pendingDirResult = null
+            result.success(emptyList<String>())
+        }
+    }
+
+    private fun persistExtraDirs() {
+        try {
+            prefs().edit()
+                .putStringSet("extra_shared_dirs", HashSet(extraSharedDirs))
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun loadExtraDirs() {
+        try {
+            val set = prefs().getStringSet("extra_shared_dirs", emptySet()) ?: emptySet()
+            extraSharedDirs.clear()
+            extraSharedDirs.addAll(set)
+        } catch (_: Throwable) {
+        }
+    }
+
     // -------------------------------------------------------------- 文件选取
 
     private fun pickFiles(result: MethodChannel.Result) {
@@ -482,6 +822,67 @@ class MainActivity : FlutterActivity() {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+
+        // ---- SAF 共享目录选择（ACTION_OPEN_DOCUMENT_TREE）
+        if (requestCode == REQ_PICK_DIR) {
+            val res = pendingDirResult
+            pendingDirResult = null
+            if (res == null) return
+            if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                res.success(emptyList<String>())
+                return
+            }
+            val treeUri = data.data!!
+            try {
+                contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            } catch (_: Throwable) {
+            }
+            val uriStr = treeUri.toString()
+            if (!extraSharedDirs.contains(uriStr)) {
+                extraSharedDirs.add(uriStr)
+                persistExtraDirs()
+            }
+            // 同时把该目录下的文件清单读出来（只读一层，避免大目录卡死）
+            val files = ArrayList<Map<String, Any?>>()
+            try {
+                val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+                val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(
+                    treeUri,
+                    docId,
+                )
+                contentResolver.query(
+                    childrenUri,
+                    arrayOf(
+                        android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        android.provider.DocumentsContract.Document.COLUMN_SIZE,
+                        android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    ),
+                    null,
+                    null,
+                    null,
+                )?.use { c ->
+                    while (c.moveToNext() && files.size < 500) {
+                        val mime = c.getString(3) ?: ""
+                        if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) continue
+                        files.add(
+                            mapOf(
+                                "name" to (c.getString(1) ?: ""),
+                                "size" to c.getLong(2),
+                                "uri" to uriStr,
+                            )
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            res.success(files)
+            return
+        }
+
         if (requestCode != REQ_PICK_FILES) return
         val res = pendingPickResult
         pendingPickResult = null
@@ -701,6 +1102,15 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CORE_PERMISSIONS) {
+            val res = pendingPermResult
+            pendingPermResult = null
+            // 全量权限场景不要求「全部授予」——用户可能有意拒绝通知，
+            // 只要没有致命项就不阻塞使用，由引导页继续展示缺失项。
+            val grantedCount = grantResults.count { it == PackageManager.PERMISSION_GRANTED }
+            res?.success(grantedCount > 0 || grantResults.isEmpty())
+            return
+        }
         if (requestCode == REQ_PERMISSIONS || requestCode == REQ_BLE_PERMISSIONS) {
             val res = pendingPermResult
             pendingPermResult = null

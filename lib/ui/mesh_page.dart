@@ -214,10 +214,17 @@ class _MeshPageState extends State<MeshPage> {
               const Icon(Icons.travel_explore, size: 18, color: QtColors.cyan),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  '本机组网地址 ${c.meshIp.isEmpty ? "未分配" : c.meshIp}'
-                  '${c.deviceModel.isEmpty ? "" : " · ${c.deviceModel}"}',
-                  style: const TextStyle(fontSize: 12, color: QtColors.textMuted),
+                child: GestureDetector(
+                  onLongPress: () async {
+                    if (c.meshIp.isEmpty) return;
+                    await Clipboard.setData(ClipboardData(text: c.meshIp));
+                    await _toast('已复制组网地址 ${c.meshIp}');
+                  },
+                  child: Text(
+                    '本机组网地址 ${c.meshIp.isEmpty ? "未分配" : c.meshIp}'
+                    '${c.deviceModel.isEmpty ? "" : " · ${c.deviceModel}"}',
+                    style: const TextStyle(fontSize: 12, color: QtColors.textMuted),
+                  ),
                 ),
               ),
             ],
@@ -370,10 +377,19 @@ class _MeshPageState extends State<MeshPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const SizedBox(height: 3),
-          Text(
-            '组网 ${p.meshIp.isEmpty ? "—" : p.meshIp}  ·  '
-            '${p.ip.isEmpty ? "IP 待补全（蓝牙已见）" : "实际 ${p.endpoint}"}',
-            style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+          GestureDetector(
+            onLongPress: () async {
+              // 长按复制：手机端点一下「更多」再复制太绕，长按即复制 IP:端口。
+              final text = p.ip.isEmpty ? p.meshIp : '${p.ip}:${p.port}';
+              if (text.isEmpty) return;
+              await Clipboard.setData(ClipboardData(text: text));
+              await _toast('已复制 $text');
+            },
+            child: Text(
+              '组网 ${p.meshIp.isEmpty ? "—" : p.meshIp}  ·  '
+              '${p.ip.isEmpty ? "IP 待补全（蓝牙已见）" : "实际 ${p.endpoint}"}',
+              style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+            ),
           ),
           const SizedBox(height: 2),
           Text(

@@ -47,7 +47,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.2.0';
+  static const String appVersion = '1.3.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -69,6 +69,21 @@ class MeshController extends ChangeNotifier {
   Timer? _probeTimer;
   Timer? _autoScanTimer;
   Timer? _blePollTimer;
+
+  /// 网络变化轮询定时器（原生 NetworkCallback → 缓存 → 这里拉取）。
+  Timer? _netPollTimer;
+
+  /// 网络事件签名去重：同一签名只重建一次，避免系统重复回调导致抖动。
+  String _lastNetSignature = '';
+
+  /// 网络重建进行中（防止并发重建，socket 重复绑定会互相打死）。
+  bool _rebuilding = false;
+
+  /// 当前网络类型（来自原生上报：wifi / cell / eth / other / none）。
+  String _netKind = 'none';
+
+  /// 是否已连接网络（原生 ConnectivityManager 判定）。
+  bool _netConnected = false;
 
   /// 蓝牙通道是否已经拉起。
   bool _bleUp = false;
@@ -182,6 +197,12 @@ class MeshController extends ChangeNotifier {
   /// 本机机型（如 V2171A）。
   String get deviceModel => identity.model;
 
+  /// 当前网络类型（wifi / cell / eth / other / none）。
+  String get netKind => _netKind;
+
+  /// 是否已连上网络（原生 ConnectivityManager 判定）。
+  bool get netConnected => _netConnected;
+
   // ------------------------------------------------------------- lifecycle
 
   Future<void> init() async {
@@ -254,11 +275,17 @@ class MeshController extends ChangeNotifier {
       await _bootRelay();
       await _bootForwards();
 
+      // 网络变化监听：这是「断开 WiFi 后组网瘫痪、重连也不恢复」的根治点。
+      // 原生 NetworkCallback 一上报，立刻重建 UDP/HTTP socket 并清僵尸 peer。
+      unawaited(_bootNetworkWatch());
+
       _inited = true;
       _statusText = _http.running
           ? '已就绪 · 端口 ${_http.port}'
           : 'HTTP 服务启动失败（端口被占用）';
       _lastError = _http.running ? null : _statusText;
+      // 首刷一次常驻通知（此后由 4 秒巡检节流同步）。
+      unawaited(_syncNotification());
     } catch (e) {
       _lastError = '$e';
       _statusText = '初始化异常：$e';
@@ -275,6 +302,8 @@ class MeshController extends ChangeNotifier {
     _probeTimer?.cancel();
     _autoScanTimer?.cancel();
     _blePollTimer?.cancel();
+    _netPollTimer?.cancel();
+    unawaited(_native.networkWatchStop());
     if (_bleUp) unawaited(_native.bleStop());
     arbiter.dispose();
     unawaited(_forwarder.stopAll());
@@ -289,6 +318,217 @@ class MeshController extends ChangeNotifier {
   void _notify() {
     if (!hasListeners) return;
     notifyListeners();
+  }
+
+  /// 供外部（启动门等非 UI 组件）主动触发一次 UI 刷新。
+  void notifyExternal() => _notify();
+
+  /// 常驻通知栏文案同步（诉求⑤：不用只看到它亮着，要看到有用信息）。
+  ///
+  /// 设计取舍：
+  /// - 不做高频刷新。通知栏重绘在部分 ROM 上有成本，且用户根本看不清毫秒级变化；
+  /// - 只在「内容真的变了」时才推（在线台数 / 端口 / 运行状态），加节流 3 秒；
+  /// - 内容优先给最有价值的信息：在线台数 + 本机端口，一眼知道现在还有没有在组网。
+  String _lastNotifText = '';
+  DateTime _lastNotifAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  Future<void> _syncNotification() async {
+    final text = _http.running
+        ? (onlinePeers.isEmpty
+            ? '待机中 · 端口 $_actualPortLabel · 暂无设备'
+            : '${onlinePeers.length} 台在线 · 端口 $_actualPortLabel')
+        : '服务未运行 · 点开重新启动';
+    if (text == _lastNotifText) return;
+    final now = DateTime.now();
+    if (now.difference(_lastNotifAt) < const Duration(seconds: 3)) return;
+    _lastNotifText = text;
+    _lastNotifAt = now;
+    unawaited(_native.updateNotification(text));
+  }
+
+  String get _actualPortLabel =>
+      '${_http.port == 0 ? identity.httpPort : _http.port}';
+
+  // ---------------------------------------------------------- 网络变化监听
+
+  /// 启动原生网络监听 + 轮询消费。
+  ///
+  /// 为什么必须轮询：原生 NetworkCallback 在系统线程触发，MethodChannel
+  /// 只有 Dart→原生 方向。用「原生缓存最近一条事件 + Dart 每 1.2 秒取一次」
+  /// 最省事也最可靠——即使连续快速切换（WiFi 关→开→换网段）也不会丢。
+  Future<void> _bootNetworkWatch() async {
+    if (!_native.isAndroid) return;
+    try {
+      final ok = await _native.networkWatchStart();
+      if (!ok) {
+        logs.warn('网络监听启动失败，降级为 15 秒轮询');
+        return;
+      }
+      final snap = await _native.networkSnapshot();
+      _netKind = (snap['kind'] ?? 'none').toString();
+      _netConnected = snap['connected'] == true;
+      _lastNetSignature = (snap['signature'] ?? '').toString();
+      logs.info('网络监听已启动（当前 ${_netLabel(_netKind)}）');
+      _netPollTimer?.cancel();
+      _netPollTimer = Timer.periodic(
+        const Duration(milliseconds: 1200),
+        (_) => unawaited(_pollNetworkEvent()),
+      );
+    } catch (e) {
+      logs.warn('网络监听异常：$e');
+    }
+  }
+
+  /// 取一条网络事件并处理（无事件直接返回）。
+  Future<void> _pollNetworkEvent() async {
+    Map<String, dynamic>? ev;
+    try {
+      ev = await _native.networkPoll();
+    } catch (_) {
+      return;
+    }
+    if (ev == null) return;
+    final reason = (ev['reason'] ?? '').toString();
+    final kind = (ev['kind'] ?? 'none').toString();
+    final sig = (ev['signature'] ?? '').toString();
+    final connected = ev['connected'] == true;
+
+    // 同步网络状态（供 arbiter 判断传输类型，避免滞后 15 秒）
+    final kindChanged = kind != _netKind;
+    _netKind = kind;
+    _netConnected = connected;
+
+    // 去重：地址签名 + 连通性都没变就不重建（系统会重复回调同一网络）
+    if (sig == _lastNetSignature && !kindChanged) return;
+    _lastNetSignature = sig;
+
+    logs.info('网络变化：${_netLabel(kind)}（${_reasonLabel(reason)}）');
+    await _onNetworkChanged(reason: reason, connected: connected, kind: kind);
+  }
+
+  /// 网络真的变了：重建 socket + 清僵尸 peer + 立刻重播。
+  ///
+  /// 这是整个 v1.3.0 最关键的修复。原实现里 UDP 与 HTTP socket 只在 init
+  /// 时绑一次，WiFi 关闭后底层网络被系统销毁，socket 表面不报错但发包
+  /// 静默丢进虚空；重连 WiFi 后 IP 变了，旧 socket 绑在已消失的接口上，
+  /// 于是「怎么都不通，必须杀进程重开」。
+  Future<void> _onNetworkChanged({
+    required String reason,
+    required bool connected,
+    required String kind,
+  }) async {
+    if (_rebuilding) return;
+    _rebuilding = true;
+    try {
+      // 1) 刷新本机 IP（网络变了，地址几乎必然变）
+      await _refreshIps();
+
+      // 2) 断网：标记全部 peer 离线，但不删除历史（用户还能看到设备记录）
+      if (!connected || kind == 'none' || _ips.isEmpty) {
+        var changed = false;
+        for (var i = 0; i < _peers.length; i++) {
+          if (_peers[i].online) {
+            _peers[i] = _peers[i].copyWith(online: false, failCount: 0);
+            changed = true;
+          }
+        }
+        _statusText = '网络已断开，等待重新连接…';
+        if (changed) _notify();
+        logs.warn('当前无网络，组网暂停（恢复后自动重连）');
+        return;
+      }
+
+      // 3) 有网：清僵尸 peer（保留记录，标离线让探活重新确认）
+      for (var i = 0; i < _peers.length; i++) {
+        final p = _peers[i];
+        // 手动添加的设备靠真实 IP 探活，网络一变它的 IP 可能失效，先标离线
+        _peers[i] = p.copyWith(online: false, failCount: 0);
+      }
+
+      // 4) 重建 UDP 发现 socket（关键！旧 socket 已绑在消失的网卡上）
+      final discOk = await _discovery.start(identity.discoveryPort);
+      if (!discOk) {
+        logs.warn('发现端口 ${identity.discoveryPort} 重建失败，稍后重试');
+      }
+
+      // 5) 重建 HTTP 服务 socket（旧 socket 同样绑在消失的网卡上）
+      var httpOk = await _http.start(identity.httpPort);
+      if (!httpOk) {
+        // 端口可能被旧连接占着，退避重试几次（每次间隔递增）
+        for (var attempt = 1; attempt <= 3 && !httpOk; attempt++) {
+          await Future<void>.delayed(Duration(milliseconds: 300 * attempt));
+          httpOk = await _http.start(identity.httpPort);
+        }
+        if (!httpOk) {
+          // 还不行就换端口（对端会通过新的 /api/info 拿到实际端口）
+          for (var p = identity.httpPort + 1; p <= identity.httpPort + 20; p++) {
+            if (await _http.start(p)) {
+              identity.httpPort = p;
+              await store.saveIdentity();
+              httpOk = true;
+              logs.warn('HTTP 端口自动切到 $p');
+              break;
+            }
+          }
+        }
+      }
+
+      // 6) 立刻重播（burst 5 轮，让对端最快速度看到新地址）
+      unawaited(_discovery.beaconNow(burst: 5));
+
+      // 7) 立刻探活一次已知设备（不等 6 秒定时器）
+      unawaited(_probeAllPeers());
+
+      _statusText = httpOk
+          ? '网络已恢复 · 端口 ${_http.port}'
+          : '网络已恢复但 HTTP 重启失败';
+      _lastError = httpOk ? null : _statusText;
+      logs.ok('组网已在新网络重建（${_netLabel(kind)}）');
+      _notify();
+    } catch (e) {
+      logs.warn('网络重建异常：$e');
+      _lastError = '网络重建异常：$e';
+      _notify();
+    } finally {
+      _rebuilding = false;
+    }
+  }
+
+  static String _netLabel(String kind) {
+    switch (kind) {
+      case 'wifi':
+        return 'WiFi';
+      case 'cell':
+        return '移动数据';
+      case 'eth':
+        return '有线网络';
+      case 'other':
+        return '其他网络';
+      default:
+        return '无网络';
+    }
+  }
+
+  static String _reasonLabel(String reason) {
+    switch (reason) {
+      case 'available':
+        return '网络可用';
+      case 'lost':
+        return '网络断开';
+      case 'capabilities':
+        return '网络类型切换';
+      case 'link':
+        return '地址变更';
+      default:
+        return reason;
+    }
+  }
+
+  /// 手动强制重建（设置页「一键修复组网」按钮用）。
+  Future<void> repairNetwork() async {
+    logs.info('手动触发组网修复…');
+    _lastNetSignature = '';
+    await _onNetworkChanged(reason: 'manual', connected: true, kind: _netKind);
   }
 
   Future<void> _refreshIps() async {
@@ -347,6 +587,8 @@ class MeshController extends ChangeNotifier {
       }
     }
     if (changed) _notify();
+    // 每 4 秒的巡检顺带同步通知栏文案（内部已节流 3 秒 + 内容去重）。
+    unawaited(_syncNotification());
   }
 
   // ------------------------------------------------------- 探活 / 主动查找

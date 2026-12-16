@@ -1,12 +1,13 @@
 # 綦桐设备端到端组网 · qtlink
 
-> 两台 Android 手机，同一个 WiFi 就能组网：互相看见、互相传文件、浏览器直接预览对方的共享目录。
+> 两台 Android 手机（现在也支持 Windows 电脑），同一个 WiFi 就能组网：互相看见、互相传文件、浏览器直接预览对方的共享目录。
 > 不经过服务器，不依赖账号，不联网也能用。
 
 <p>
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
+<img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.2.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.3.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -14,13 +15,28 @@
 
 ## 这是什么
 
-一个走内网的端到端文件通道。装在两台手机上，打开即自动发现彼此，随后：
+一个走内网的端到端文件通道。装在两台手机上（或手机 + Windows 电脑），打开即自动发现彼此，随后：
 
 - **看得见** — 双方设备名、局域网 IP、服务端口一目了然，名字和端口都能当场改
 - **传得动** — 双向推文件/拉文件，逐块进度条，中文文件名不糊
 - **开得看** — 手机浏览器打开 `http://对方IP:8089`，就能浏览、下载、上传对方共享目录里的文件
+- **常驻可控** — 通知栏实时显示在线台数与端口，控制中心磁贴一键启停，可开关「隐藏多任务」
+- **断了能自愈** — 断 WiFi、换网段、开热点后自动重建组网，不需要杀进程重开
 
 没有中转服务器，没有云端账号，没有埋点。数据只在两个局域网节点之间流动。
+
+## 跨平台：手机 ↔ Windows
+
+`windows_app/` 是 Windows 桌面端（Go 1.22 单文件 exe，约 5.6MB，零依赖），与手机端协议 100% 相同：
+
+| 项目 | 值 |
+|---|---|
+| UDP 发现 | 端口 47777，2500ms 广播一次 + 子网定向广播 |
+| HTTP 服务 | 默认 8089，占用时 +1..+20 退避 |
+| 组网虚拟 IP | FNV-1a 哈希 → `10.66.0.2~254`（两端算法一致） |
+| 文件接口 | `/api/files`、`/api/download`、`/api/upload`、`/api/peers` |
+
+网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
 
 ## 四种发现方式（互为兜底）
 

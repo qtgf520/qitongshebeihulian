@@ -3,9 +3,11 @@ import 'package:flutter/services.dart';
 
 import 'core/mesh_controller.dart';
 import 'core/models.dart';
+import 'core/onboarding.dart';
 import 'core/theme.dart';
 import 'ui/files_page.dart';
 import 'ui/mesh_page.dart';
+import 'ui/permission_guide.dart';
 import 'ui/settings_page.dart';
 import 'ui/status_panel.dart';
 import 'ui/transfers_page.dart';
@@ -37,8 +39,6 @@ class _QtLinkAppState extends State<QtLinkApp> {
     // 首帧渲染后再初始化网络服务，避免启动卡白屏。
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await MeshController.instance.init();
-      // 初始化完成后拉起前台服务，让服务在用户切后台后仍保持存活。
-      await MeshController.instance.native.startForegroundService();
     });
   }
 
@@ -48,8 +48,68 @@ class _QtLinkAppState extends State<QtLinkApp> {
       title: '綦桐设备端到端组网',
       debugShowCheckedModeBanner: false,
       theme: buildQtTheme(),
-      home: const HomeShell(),
+      home: const BootstrapGate(),
+      routes: {
+        '/home': (_) => const HomeShell(),
+        '/permissions': (_) => const PermissionGuidePage(),
+      },
     );
+  }
+}
+
+/// 启动门：首启先进权限引导页，非首启直接进主界面。
+///
+/// 为什么不在 App 启动时静默申请权限：Android 必须在「有前台 Activity」的
+/// 交互场景里弹授权框，静默申请会被系统直接拒掉且不给任何提示。所以把它
+/// 做成一个真正的页面：首启自动触发一次批量授权，之后从设置页随时能进。
+class BootstrapGate extends StatefulWidget {
+  const BootstrapGate({super.key});
+
+  @override
+  State<BootstrapGate> createState() => _BootstrapGateState();
+}
+
+class _BootstrapGateState extends State<BootstrapGate> {
+  bool? _onboarded;
+
+  @override
+  void initState() {
+    super.initState();
+    _check();
+  }
+
+  Future<void> _check() async {
+    final done = await Onboarding.isDone();
+    if (!mounted) return;
+    setState(() => _onboarded = done);
+    if (done) {
+      // 非首启也要每次启动核对一次权限：用户可能在某次系统升级后把权限收回了。
+      final audit = await MeshController.instance.native.permissionAudit();
+      final ok = audit['notification'] == true &&
+          audit['nearby'] == true &&
+          audit['battery'] == true;
+      if (!ok && mounted) {
+        // 有缺项但不打断：只推一次提示，由用户在组网页顶部自己决定。
+        MeshController.instance.logs.warn('有权限未授予，可能影响发现与后台保活');
+        MeshController.instance.notifyExternal();
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_onboarded == null) {
+      return const Scaffold(
+        backgroundColor: QtColors.bg,
+        body: Center(
+          child: CircularProgressIndicator(color: QtColors.cyan),
+        ),
+      );
+    }
+    if (_onboarded == false) {
+      return const PermissionGuidePage(firstRun: true);
+    }
+    return const HomeShell();
   }
 }
 
@@ -70,6 +130,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 进入主界面即：标记首启完成 + 拉起前台服务。
+    //
+    // 为什么不放在 main() 里：前端服务必须在用户已过完权限引导后再拉起，
+    // 否则 Android 13+ 没通知权限时 startForeground 会直接抛异常崩溃。
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await Onboarding.markDone();
+      final audit = await c.native.permissionAudit();
+      if (audit['notification'] == true) {
+        await c.native.startForegroundService();
+      }
+    });
   }
 
   @override

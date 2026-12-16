@@ -238,6 +238,130 @@ class NativeBridge {
     final ok = await _invoke<bool>('isIgnoringBattery');
     return ok ?? false;
   }
+
+  // ---------------------------------------------------------- 网络变化监听
+
+  /// 启动原生网络变化监听（WiFi 断开/重连/切网段/开热点都会上报）。
+  Future<bool> networkWatchStart() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('networkWatchStart') ?? false;
+  }
+
+  /// 停止网络变化监听。
+  Future<bool> networkWatchStop() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('networkWatchStop') ?? false;
+  }
+
+  /// 拉一次当前网络快照（connected / kind / ips / signature）。
+  Future<Map<String, dynamic>> networkSnapshot() async {
+    if (!isAndroid) return <String, dynamic>{'connected': false, 'kind': 'none'};
+    final raw = await _invoke<Map<dynamic, dynamic>>('networkSnapshot');
+    if (raw == null) return <String, dynamic>{'connected': false, 'kind': 'none'};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 取走最近一次网络变化事件（取完即清空）；无事件时返回 null。
+  ///
+  /// 为什么用轮询而不是 EventChannel：原生 NetworkCallback 在系统线程触发，
+  /// 要在那里安全回调 Dart 需要维护 EventChannel 的 sink 生命周期；
+  /// 轮询 1.5 秒一次成本极低，且冷启动/切后台都不会丢事件，更稳。
+  Future<Map<String, dynamic>?> networkPoll() async {
+    if (!isAndroid) return null;
+    final raw = await _invoke<Map<dynamic, dynamic>>('networkPoll');
+    if (raw == null) return null;
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  // ---------------------------------------------------------- 权限一站式引导
+
+  /// 权限审计：返回全部关键权限状态（notification/nearby/bluetooth/battery...）。
+  Future<Map<String, dynamic>> permissionAudit() async {
+    if (!isAndroid) {
+      return <String, dynamic>{
+        'notification': true,
+        'nearby': true,
+        'bluetooth': true,
+        'battery': true,
+      };
+    }
+    final raw = await _invoke<Map<dynamic, dynamic>>('permissionAudit');
+    if (raw == null) return <String, dynamic>{};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 一次性申请全部核心运行时权限。
+  Future<bool> requestCorePermissions() async {
+    if (!isAndroid) return true;
+    return await _invoke<bool>('requestCorePermissions') ?? false;
+  }
+
+  /// 跳系统「应用信息」页（权限被永久拒绝时用）。
+  Future<bool> openAppSettings() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('openAppSettings') ?? false;
+  }
+
+  /// 跳系统「通知设置」页。
+  Future<bool> openNotificationSettings() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('openNotificationSettings') ?? false;
+  }
+
+  // ------------------------------------------------------------ 隐藏多任务
+
+  /// 设置是否从最近任务列表隐藏本 App。
+  Future<bool> setHideFromRecents(bool hide) async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('setHideFromRecents', {'hide': hide}) ?? false;
+  }
+
+  /// 读取「隐藏多任务」开关状态。
+  Future<bool> getHideFromRecents() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('getHideFromRecents') ?? false;
+  }
+
+  // ------------------------------------------------------------ 外部共享目录
+
+  /// 让用户通过 SAF 选一个外部文件夹加入共享，返回该目录下的文件清单。
+  Future<List<Map<String, dynamic>>> pickShareDir() async {
+    if (!isAndroid) return const [];
+    final raw = await _invoke<List<dynamic>>('pickShareDir');
+    if (raw == null) return const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => e.map((k, v) => MapEntry(k.toString(), v)))
+        .toList(growable: false);
+  }
+
+  /// 已授权的外部共享目录（SAF tree URI 列表）。
+  Future<List<String>> listExtraSharedDirs() async {
+    if (!isAndroid) return const [];
+    final raw = await _invoke<List<dynamic>>('listExtraSharedDirs');
+    if (raw == null) return const [];
+    return raw.map((e) => e.toString()).toList(growable: false);
+  }
+
+  /// 清空全部外部共享目录授权。
+  Future<bool> clearExtraSharedDirs() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('clearExtraSharedDirs') ?? false;
+  }
+
+  // ------------------------------------------------------------ 控制中心磁贴
+
+  /// 请求刷新控制中心磁贴状态（服务启停后调用）。
+  Future<bool> syncTile() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('syncTile') ?? false;
+  }
+
+  /// 更新常驻通知文案（在线台数 / 端口）。
+  Future<bool> updateNotification(String text) async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('updateNotification', {'text': text}) ?? false;
+  }
 }
 
 class PickedFile {
