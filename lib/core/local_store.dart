@@ -194,6 +194,31 @@ class LocalStore {
   /// 端口转发规则（内存态，[loadAdvanced]/[saveAdvanced] 负责持久化）。
   final List<PortForward> forwards = <PortForward>[];
 
+  /// 传输限速（字节/秒），0 表示不限速。
+  ///
+  /// 为什么放在全局而不是 per-peer：实际瓶颈是「这台手机出口带宽」，
+  /// 多个对端同时拉文件时，全局上限才是用户真正想要的语义。
+  int throttleBps = 0;
+
+  /// 传输历史（最多 50 条，运行态刷新，落盘用于重启后可见）。
+  final List<TransferTask> transfers = <TransferTask>[];
+
+  /// 每台设备的共享网络策略（按 peerId 持久化）。
+  ///
+  /// 为什么用 Map 而非 List：设备 id 唯一，查找/更新 O(1)，
+  /// 也天然避免同一设备出现两条互相矛盾的策略。
+  final Map<String, PeerSharePolicy> sharePolicies = <String, PeerSharePolicy>{};
+
+  /// 取某台设备的策略（不存在则按「全部关闭」返回临时对象，不写库）。
+  PeerSharePolicy policyOf(String peerId) =>
+      sharePolicies[peerId] ?? PeerSharePolicy(peerId: peerId);
+
+  /// 设置策略并落盘。
+  Future<void> setPolicy(PeerSharePolicy p) async {
+    sharePolicies[p.peerId] = p;
+    await saveAdvanced();
+  }
+
   File get _advancedFile => File('${_root.path}/advanced.json');
 
   /// 读取中继与转发配置；文件缺失或损坏时保持默认值，绝不抛错。
@@ -221,6 +246,31 @@ class LocalStore {
                 ),
           );
       }
+      final bps = int.tryParse('${decoded['throttleBps']}');
+      if (bps != null && bps >= 0) throttleBps = bps;
+      final trRaw = decoded['transfers'];
+      if (trRaw is List) {
+        transfers
+          ..clear()
+          ..addAll(
+            trRaw
+                .whereType<Map>()
+                .map((e) => TransferTask.fromJson(
+                      e.map((k, v) => MapEntry(k.toString(), v)),
+                    ))
+                .whereType<TransferTask>(),
+          );
+      }
+      final spRaw = decoded['sharePolicies'];
+      if (spRaw is List) {
+        sharePolicies.clear();
+        for (final e in spRaw.whereType<Map>()) {
+          final p = PeerSharePolicy.fromJson(
+            e.map((k, v) => MapEntry(k.toString(), v)),
+          );
+          if (p != null) sharePolicies[p.peerId] = p;
+        }
+      }
     } catch (_) {}
   }
 
@@ -231,6 +281,15 @@ class LocalStore {
       final data = <String, dynamic>{
         'relay': relay.toJson(),
         'forwards': forwards.map((e) => e.toJson()).toList(growable: false),
+        'throttleBps': throttleBps,
+        // 只存最近 20 条：完整 50 条会让 json 膨胀，且过期记录没保留价值。
+        'transfers': transfers
+            .take(20)
+            .map((e) => e.toJson())
+            .toList(growable: false),
+        'sharePolicies': sharePolicies.values
+            .map((e) => e.toJson())
+            .toList(growable: false),
       };
       final tmp = File('${_advancedFile.path}.part');
       await tmp.writeAsString(jsonEncode(data), flush: true);

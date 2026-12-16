@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.4.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.5.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -38,6 +38,17 @@
 | 文件接口 | `/api/files`、`/api/download`、`/api/upload`、`/api/peers` |
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
+
+## v1.5.0：传输限速 + 断点续传补齐 + 任务不丢
+
+### 限速：别把整条 WiFi 吃满
+传大文件时如果不限速，同网段其他人的上网会被明显拖慢。现在两端都能限速：传输页点「限速」选档位（不限速 / 8 / 4 / 2 / 1 MB/s / 512 / 256 KB/s），Windows 控制台也有同样的下拉框。**进行中的传输立刻生效**，不用中断重传。
+
+### 断点续传：手机端补齐
+v1.4.0 只在桌面端做了续传，手机发文件断开还得从头上传。现在手机端也有了：先问对端「你收到多少字节了」，从那个位置接着传；失败按 1s / 2s / 4s 退避重试，每一轮都重新核对对端真实进度。
+
+### 任务不丢：重启也能续
+传输记录写入本地文件，App 被系统回收后再打开仍能看到进度。失败的任务有「断点续传」按钮，进行中的任务有「取消」按钮（已写入的字节保留，下次还能接着来）。
 
 ## v1.4.0：断点续传 + 图形控制台 + 批量传输
 

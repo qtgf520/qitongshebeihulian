@@ -34,6 +34,11 @@ type Store struct {
 	Root   string
 	Shared string
 	ID     Identity
+
+	// ThrottleBps 传输限速（字节/秒），0 表示不限速。
+	//
+	// 与手机端 advanced.json 的 throttleBps 同一语义，方便用户两端看到一致的数值。
+	ThrottleBps int64 `json:"throttleBps"`
 }
 
 const appVersion = "1.4.0"
@@ -119,6 +124,45 @@ func openStore() (*Store, error) {
 
 func (s *Store) identPath() string { return filepath.Join(s.Root, "identity.json") }
 
+// cfgPath 限速等运行配置的落盘位置（与手机端 advanced.json 对应）。
+func (s *Store) cfgPath() string { return filepath.Join(s.Root, "advanced.json") }
+
+// loadCfg 读取限速配置；文件缺失/损坏时保持默认（不限速）。
+func (s *Store) loadCfg() {
+	raw, err := os.ReadFile(s.cfgPath())
+	if err != nil {
+		return
+	}
+	var v struct {
+		ThrottleBps int64 `json:"throttleBps"`
+	}
+	if json.Unmarshal(raw, &v) == nil && v.ThrottleBps >= 0 {
+		s.ThrottleBps = v.ThrottleBps
+	}
+}
+
+// saveCfg 写限速配置（先写 .part 再改名，避免半截文件）。
+func (s *Store) saveCfg() {
+	raw, err := json.MarshalIndent(struct {
+		ThrottleBps int64 `json:"throttleBps"`
+	}{s.ThrottleBps}, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := s.cfgPath() + ".part"
+	if os.WriteFile(tmp, raw, 0o644) == nil {
+		_ = os.Rename(tmp, s.cfgPath())
+	}
+}
+
+// currentThrottleBps 供传输层读取当前限速值。
+func currentThrottleBps() int64 {
+	if store == nil {
+		return 0
+	}
+	return store.ThrottleBps
+}
+
 func (s *Store) load() {
 	s.ID = Identity{
 		HTTP:    8089,
@@ -156,6 +200,8 @@ func (s *Store) load() {
 	}
 	s.ID.Version = appVersion
 	s.save()
+	// 限速等运行配置（缺失则保持不变，不影响首次启动）。
+	s.loadCfg()
 }
 
 // platformModel 返回平台标识，让对端设备列表能区分 Windows / macOS / Linux。

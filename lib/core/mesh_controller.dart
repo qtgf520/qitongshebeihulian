@@ -12,6 +12,8 @@ import 'models.dart';
 import 'native_bridge.dart';
 import 'port_forward_service.dart';
 import 'relay_service.dart';
+import 'throttle.dart';
+import 'transfer_engine.dart';
 
 /// 全局组网状态中枢。
 ///
@@ -47,7 +49,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.4.0';
+  static const String appVersion = '1.5.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -60,6 +62,15 @@ class MeshController extends ChangeNotifier {
   final List<Peer> _peers = <Peer>[];
   final List<TransferTask> _transfers = <TransferTask>[];
   final List<SharedFile> _files = <SharedFile>[];
+
+  /// 已请求取消的任务 id 集合（传输循环每 chunk 检查一次）。
+  final Set<String> _cancelled = <String>{};
+
+  /// 限速令牌桶（throttleBps 变更时重建）。
+  TokenBucket? _bucket;
+
+  /// 最近一次任务落盘时间（节流，避免每 chunk 都写文件）。
+  int _lastPersistAt = 0;
 
   Map<String, dynamic> _netInfo = <String, dynamic>{};
   Map<String, dynamic> _p2p = <String, dynamic>{'supported': false};
@@ -212,6 +223,22 @@ class MeshController extends ChangeNotifier {
     try {
       await store.init();
       await store.loadAdvanced();
+      // 恢复上次的限速设置与传输历史（重启后用户能看到真实进度）。
+      if (store.throttleBps > 0) {
+        _bucket = TokenBucket(bytesPerSecond: store.throttleBps);
+      }
+      if (store.transfers.isNotEmpty) {
+        _transfers
+          ..clear()
+          ..addAll(store.transfers.take(50));
+        // 上次被杀时正在跑的任务，重启后标记为「已中断」供用户手动续传。
+        for (final t in _transfers) {
+          if (t.state == TransferState.running) {
+            t.state = TransferState.failed;
+            t.message = '上次传输被中断，点重试可从断点续传';
+          }
+        }
+      }
       await _refreshIps();
       final ok = await _http.start(identity.httpPort);
       if (!ok) {
@@ -1170,7 +1197,7 @@ class MeshController extends ChangeNotifier {
     await _refreshFiles();
   }
 
-  /// 把共享文件推送到对端（原始字节流 POST）。
+  /// 把共享文件推送到对端（断点续传 + 限速 + 退避重试）。
   Future<bool> pushFile(Peer peer, SharedFile file) async {
     final task = TransferTask(
       id: 'out-${DateTime.now().microsecondsSinceEpoch}',
@@ -1179,59 +1206,61 @@ class MeshController extends ChangeNotifier {
       peerLabel: peer.name,
       total: file.size,
     );
-    _transfers.insert(0, task);
-    if (_transfers.length > 50) _transfers.removeRange(50, _transfers.length);
+    _pushTask(task);
     _notify();
 
-    HttpClient? client;
+    var lastNotify = 0;
     try {
       final local = store.fileInShared(file.name);
       if (!await local.exists()) throw StateError('本地文件不存在');
-      final realSize = await local.length();
-      task.total = realSize;
 
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
-      final uri = Uri.parse(
-        'http://${peer.ip}:${peer.port}/api/upload?name=${Uri.encodeQueryComponent(file.name)}',
+      final res = await TransferEngine.instance.sendFile(
+        local: local,
+        name: file.name,
+        host: peer.ip,
+        port: peer.port,
+        bucket: _bucket,
+        cancelled: () => _cancelled.contains(task.id),
+        onProgress: (done, total) {
+          task.done = done;
+          task.total = total;
+          // 每 200ms 才刷一次 UI：每个 chunk 都 notify 会让主线程卡顿。
+          final now = DateTime.now().millisecondsSinceEpoch;
+          if (now - lastNotify < 200) return;
+          lastNotify = now;
+          _notify();
+        },
       );
-      final req = await client.postUrl(uri).timeout(const Duration(seconds: 10));
-      req.headers.set('x-qtlink-rev', '1');
-      req.headers.contentType = ContentType.binary;
-      req.contentLength = realSize;
 
-      await for (final chunk in local.openRead()) {
-        req.add(chunk);
-        task.done += chunk.length;
-        if (task.total > 0) _notify();
-      }
-      final resp = await req.close().timeout(const Duration(seconds: 30));
-      final body = await resp.transform(const SystemEncoding().decoder).join();
-      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+      task.done = res.bytes;
+      if (res.ok) {
         task
-          ..done = realSize
           ..state = TransferState.done
-          ..message = '发送成功';
+          ..message = res.message;
         _statusText = '已发送 ${file.name} → ${peer.name}';
         _notify();
+        unawaited(_persistTransfers());
         return true;
       }
       task
         ..state = TransferState.failed
-        ..message = 'HTTP ${resp.statusCode} ${body.trim()}';
+        ..message = res.message;
       _notify();
+      unawaited(_persistTransfers());
       return false;
     } catch (e) {
       task
         ..state = TransferState.failed
         ..message = '$e';
       _notify();
+      unawaited(_persistTransfers());
       return false;
     } finally {
-      client?.close(force: true);
+      _cancelled.remove(task.id);
     }
   }
 
-  /// 从对端拉取文件并保存到系统下载目录。
+  /// 从对端拉取文件并保存到系统下载目录（Range 续传 + 限速）。
   Future<bool> pullFile(Peer peer, SharedFile file) async {
     final task = TransferTask(
       id: 'in-${DateTime.now().microsecondsSinceEpoch}',
@@ -1240,64 +1269,158 @@ class MeshController extends ChangeNotifier {
       peerLabel: peer.name,
       total: file.size,
     );
-    _transfers.insert(0, task);
-    if (_transfers.length > 50) _transfers.removeRange(50, _transfers.length);
+    _pushTask(task);
     _notify();
 
-    HttpClient? client;
-    File? tmp;
+    File? part;
+    var lastNotify = 0;
     try {
-      final dir = await Directory('${store.sharedDir.path}/../tmp').create(recursive: true);
-      tmp = File('${dir.path}/${DateTime.now().microsecondsSinceEpoch}_${file.name}');
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
-      final uri = Uri.parse(
-        'http://${peer.ip}:${peer.port}/api/download?name=${Uri.encodeQueryComponent(file.name)}',
+      final dir = await Directory('${store.sharedDir.path}/../tmp')
+          .create(recursive: true);
+      // 确定性文件名：断点续传必须能找到上次的 .dlpart。
+      part = File('${dir.path}/${LocalStore.sanitizeName(file.name)}.dlpart');
+
+      final res = await TransferEngine.instance.recvFile(
+        partFile: part,
+        name: file.name,
+        host: peer.ip,
+        port: peer.port,
+        bucket: _bucket,
+        cancelled: () => _cancelled.contains(task.id),
+        onProgress: (done, total) {
+          task.done = done;
+          if (total > 0) task.total = total;
+          final now = DateTime.now().millisecondsSinceEpoch;
+          if (now - lastNotify < 200) return;
+          lastNotify = now;
+          _notify();
+        },
       );
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
-      final resp = await req.close().timeout(const Duration(seconds: 20));
-      if (resp.statusCode != HttpStatus.ok) {
-        throw HttpException('HTTP ${resp.statusCode}');
+
+      if (!res.ok) {
+        task
+          ..done = res.bytes
+          ..state = TransferState.failed
+          ..message = res.message;
+        _notify();
+        unawaited(_persistTransfers());
+        // 关键：失败/取消时保留 .dlpart —— 下次点重试可从这里接着下。
+        return false;
       }
-      final sink = tmp.openWrite();
-      var got = 0;
-      await for (final chunk in resp) {
-        sink.add(chunk);
-        got += chunk.length;
-        task.done = got;
-        if (task.total > 0) _notify();
-      }
-      await sink.flush();
-      await sink.close();
 
       // 一份进共享目录（App 内可见），一份进系统下载目录（方便其他 App 用）。
-      await store.importFile(tmp.path, file.name);
-      final saved = await _native.saveToDownloads(tmp.path, file.name);
+      await store.importFile(part.path, file.name);
+      final saved = await _native.saveToDownloads(part.path, file.name);
 
       task
-        ..done = got
+        ..done = res.bytes
         ..state = TransferState.done
         ..message = saved != null ? '已保存到 $saved' : '已保存到共享目录';
       _statusText = '已接收 ${file.name}（${file.sizeLabel}）';
       await _refreshFiles();
       _notify();
+      unawaited(_persistTransfers());
+      // 只有成功才清理临时分片。
+      try {
+        if (await part.exists()) await part.delete();
+      } catch (_) {}
       return true;
     } catch (e) {
       task
         ..state = TransferState.failed
         ..message = '$e';
       _notify();
+      unawaited(_persistTransfers());
       return false;
     } finally {
-      client?.close(force: true);
-      try {
-        if (tmp != null && await tmp.exists()) await tmp.delete();
-      } catch (_) {}
+      _cancelled.remove(task.id);
     }
   }
 
   void clearTransfers() {
     _transfers.clear();
+    unawaited(_persistTransfers(force: true));
     _notify();
+  }
+
+  // ------------------------------------------------------- 传输限速与任务控制
+
+  /// 当前限速（字节/秒），0=不限速。
+  int get throttleBps => store.throttleBps;
+
+  /// 设置限速；立即生效（进行中的传输下一 chunk 就按新速率走）。
+  Future<void> setThrottleBps(int bps) async {
+    final v = bps < 0 ? 0 : bps;
+    store.throttleBps = v;
+    _bucket = v > 0 ? TokenBucket(bytesPerSecond: v) : null;
+    _statusText = v > 0 ? '已限速 ${ThrottlePreset.labelFor(v)}' : '已取消限速';
+    await store.saveAdvanced();
+    _notify();
+  }
+
+  /// 取消进行中的任务（下个 chunk 边界生效，已写入的字节不丢）。
+  void cancelTransfer(String id) {
+    _cancelled.add(id);
+    final i = _transfers.indexWhere((t) => t.id == id);
+    if (i >= 0) {
+      _transfers[i].message = '正在取消…';
+      _notify();
+    }
+  }
+
+  /// 重试失败任务：从已落盘偏移续传（不是从 0 重来）。
+  ///
+  /// 备注：只支持「本机→对端」的重试。下载重试需要知道对端设备，
+  /// 而持久化里只有名字，找不到 peer 时提示用户重新从设备页发起。
+  Future<bool> retryTransfer(String id) async {
+    final task = _transfers.cast<TransferTask?>().firstWhere(
+          (t) => t?.id == id,
+          orElse: () => null,
+        );
+    if (task == null) return false;
+    if (task.direction != 'up') {
+      task.message = '请在设备页重新发起下载';
+      _notify();
+      return false;
+    }
+    final peer = _peers.cast<Peer?>().firstWhere(
+          (p) => p?.name == task.peerLabel && p!.online,
+          orElse: () => null,
+        );
+    final file = _files.cast<SharedFile?>().firstWhere(
+          (f) => f?.name == task.fileName,
+          orElse: () => null,
+        );
+    if (peer == null || file == null) {
+      task.message = peer == null ? '对端不在线' : '本地文件已不存在';
+      _notify();
+      return false;
+    }
+    // 移除旧记录，重新走完整流程（引擎会自己查偏移续传）。
+    _transfers.remove(task);
+    _notify();
+    return pushFile(peer, file);
+  }
+
+  /// 任务入队（统一维护 50 条上限并触发落盘）。
+  void _pushTask(TransferTask task) {
+    _transfers.insert(0, task);
+    if (_transfers.length > 50) _transfers.removeRange(50, _transfers.length);
+    unawaited(_persistTransfers(force: true));
+  }
+
+  /// 任务表落盘（节流：非强制时最多 2 秒一次）。
+  ///
+  /// 为什么不每次都写：一个 1GB 文件有上万个 chunk，
+  /// 每 chunk 写一次 json 会把闪存写穿，也拖慢传输本身。
+  Future<void> _persistTransfers({bool force = false}) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!force && now - _lastPersistAt < 2000) return;
+    _lastPersistAt = now;
+    store.transfers
+      ..clear()
+      ..addAll(_transfers);
+    await store.saveAdvanced();
   }
 
   void clearError() {

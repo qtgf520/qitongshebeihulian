@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/mesh_controller.dart';
 import '../core/models.dart';
 import '../core/theme.dart';
+import '../core/throttle.dart';
 import 'widgets.dart';
 
 /// 传输页：收发任务进度与历史。
@@ -24,6 +25,28 @@ class _TransfersPageState extends State<TransfersPage> {
         final list = c.transfers;
         return Column(
           children: [
+            if (list.any((t) => t.state == TransferState.running))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Row(
+                  children: [
+                    const Icon(Icons.speed, size: 14, color: QtColors.cyan),
+                    const SizedBox(width: 6),
+                    Text(
+                      '限速 ${ThrottlePreset.labelFor(c.throttleBps)}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: QtColors.textMuted,
+                      ),
+                    ),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: () => _pickThrottle(context),
+                      child: const Text('调整'),
+                    ),
+                  ],
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
               child: Row(
@@ -33,6 +56,11 @@ class _TransfersPageState extends State<TransfersPage> {
                     style: const TextStyle(fontSize: 13, color: QtColors.textMuted),
                   ),
                   const Spacer(),
+                  TextButton.icon(
+                    onPressed: () => _pickThrottle(context),
+                    icon: const Icon(Icons.speed, size: 15),
+                    label: const Text('限速'),
+                  ),
                   if (list.isNotEmpty)
                     TextButton.icon(
                       onPressed: () {
@@ -149,7 +177,79 @@ class _TransfersPageState extends State<TransfersPage> {
               style: TextStyle(fontSize: 11, color: stateColor),
             ),
           ],
+          if (t.state == TransferState.failed || t.state == TransferState.running)
+            Align(
+              alignment: Alignment.centerRight,
+              child: t.state == TransferState.failed
+                  ? TextButton.icon(
+                      onPressed: () async {
+                        final ok = await c.retryTransfer(t.id);
+                        if (context.mounted) {
+                          qtToast(context, ok ? '已从断点续传' : (t.message.isEmpty ? '重试失败' : t.message));
+                        }
+                      },
+                      icon: const Icon(Icons.refresh, size: 15),
+                      label: const Text('断点续传'),
+                    )
+                  : TextButton.icon(
+                      onPressed: () {
+                        c.cancelTransfer(t.id);
+                        qtToast(context, '正在取消');
+                      },
+                      icon: const Icon(Icons.cancel_outlined, size: 15),
+                      label: const Text('取消'),
+                    ),
+            ),
         ],
+      ),
+    );
+  }
+
+  /// 选择限速档位。
+  Future<void> _pickThrottle(BuildContext context) async {
+    final cur = c.throttleBps;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: QtColors.surface,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 14, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  '传输限速',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  '限制本机传输带宽，避免占满 WiFi 影响其他设备上网',
+                  style: TextStyle(fontSize: 12, color: QtColors.textMuted),
+                ),
+              ),
+            ),
+            for (final p in ThrottlePreset.all)
+              ListTile(
+                dense: true,
+                title: Text(p.label, style: const TextStyle(fontSize: 14)),
+                trailing: p.bytesPerSecond == cur
+                    ? const Icon(Icons.check, size: 18, color: QtColors.cyan)
+                    : null,
+                onTap: () async {
+                  await c.setThrottleBps(p.bytesPerSecond);
+                  if (ctx.mounted) Navigator.of(ctx).pop();
+                },
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
       ),
     );
   }

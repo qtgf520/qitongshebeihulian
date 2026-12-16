@@ -111,7 +111,12 @@ func sendFile(p Peer, path string, showProgress bool) (int64, error) {
 
 		target := fmt.Sprintf("http://%s:%d/api/upload?name=%s&offset=%d",
 			p.IP, p.Port, url.QueryEscape(name), offset)
-		req, err := http.NewRequest(http.MethodPost, target, f)
+		// 桌面端同样支持限速：套一层令牌桶 Reader，语义与手机端一致。
+		var sendBody io.Reader = f
+		if bps := currentThrottleBps(); bps > 0 {
+			sendBody = newThrottleReader(f, bps)
+		}
+		req, err := http.NewRequest(http.MethodPost, target, sendBody)
 		if err != nil {
 			f.Close()
 			return offset, err
@@ -210,7 +215,11 @@ func fetchFile(p Peer, name string, showProgress bool) (string, int64, error) {
 			resp.Body.Close()
 			return out, 0, err
 		}
-		n, copyErr := copyWithProgress(f, resp.Body, have, showProgress)
+		var dlReader io.Reader = resp.Body
+		if bps := currentThrottleBps(); bps > 0 {
+			dlReader = newThrottleReader(resp.Body, bps)
+		}
+		n, copyErr := copyWithProgress(f, dlReader, have, showProgress)
 		resp.Body.Close()
 		closeErr := f.Close()
 		if copyErr != nil || closeErr != nil {

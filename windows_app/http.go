@@ -109,6 +109,8 @@ func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 		h.upload(w, r)
 	case "/api/upload-status":
 		h.uploadStatus(w, r)
+	case "/api/throttle":
+		h.throttle(w, r)
 	case "/api/peers":
 		h.peers(w)
 	default:
@@ -414,4 +416,42 @@ func probeInfo(ip string, fallbackPort int) (InfoReply, bool) {
 		}
 	}
 	return InfoReply{}, false
+}
+
+// throttle 传输限速接口。
+//
+// GET 返回当前限速，POST（body JSON {"bytesPerSecond":N} 或 query bps=N）设置。
+// 语义与手机端一致：0 表示不限速。
+func (h *HTTPServer) throttle(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		h.writeJSON(w, map[string]any{
+			"ok":             true,
+			"bytesPerSecond": h.st.ThrottleBps,
+		}, 200)
+		return
+	}
+	var bps int64 = -1
+	if q := r.URL.Query().Get("bps"); q != "" {
+		if v, err := strconv.ParseInt(q, 10, 64); err == nil {
+			bps = v
+		}
+	}
+	if bps < 0 {
+		var body struct {
+			BytesPerSecond int64 `json:"bytesPerSecond"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil {
+			bps = body.BytesPerSecond
+		}
+	}
+	if bps < 0 {
+		h.writeJSON(w, map[string]any{"ok": false, "error": "invalid bps"}, 400)
+		return
+	}
+	h.st.ThrottleBps = bps
+	h.st.saveCfg()
+	h.writeJSON(w, map[string]any{
+		"ok":             true,
+		"bytesPerSecond": h.st.ThrottleBps,
+	}, 200)
 }

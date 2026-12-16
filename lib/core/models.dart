@@ -366,6 +366,92 @@ class TransferTask {
   final DateTime startedAt;
 
   double get progress => total <= 0 ? 0 : (done / total).clamp(0.0, 1.0);
+
+  /// 落盘用：只保留「能恢复任务」的必要字段。
+  ///
+  /// 为什么持久化：手机后台被系统回收是常态，用户传到一半切个 App 回来
+  /// 任务表全空会以为传输丢了。存下来后重启能看到真实进度并手动续传。
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'fileName': fileName,
+        'direction': direction,
+        'peerLabel': peerLabel,
+        'total': total,
+        'done': done,
+        'state': state.name,
+        'message': message,
+        'startedAt': startedAt.millisecondsSinceEpoch,
+      };
+
+  static TransferTask? fromJson(Map<String, dynamic> json) {
+    final id = (json['id'] ?? '').toString();
+    final fileName = (json['fileName'] ?? '').toString();
+    if (id.isEmpty || fileName.isEmpty) return null;
+    final stateRaw = (json['state'] ?? '').toString();
+    final state = TransferState.values.firstWhere(
+      (s) => s.name == stateRaw,
+      orElse: () => TransferState.failed,
+    );
+    final ms = int.tryParse('${json['startedAt']}');
+    return TransferTask(
+      id: id,
+      fileName: fileName,
+      direction: (json['direction'] ?? 'up').toString(),
+      peerLabel: (json['peerLabel'] ?? '').toString(),
+      total: int.tryParse('${json['total']}') ?? 0,
+      done: int.tryParse('${json['done']}') ?? 0,
+      state: state,
+      message: (json['message'] ?? '').toString(),
+      startedAt: ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms),
+    );
+  }
+}
+
+/// 每台设备的「是否共享网络」策略。
+///
+/// 用户诉求原话：「每个设备而且可以单独设置是否共享网络」。
+/// 因此策略必须**按设备 id 持久化**，而不是一个全局开关：
+/// - [allowShareToMe]：允许这台设备共享网络给我（我用它的网络上网）；
+/// - [allowMeShareTo]：允许我把网络共享给这台设备（它用我的网络上网）。
+///
+/// 为什么拆成双向两个布尔：共享网络本质是「A 借 B 的出口」，
+/// 单向授权比「打开/关闭」更精确——我可以只借它的网，而不让它借我的。
+class PeerSharePolicy {
+  PeerSharePolicy({
+    required this.peerId,
+    this.peerName = '',
+    this.allowShareToMe = false,
+    this.allowMeShareTo = false,
+  });
+
+  final String peerId;
+  String peerName;
+
+  /// 允许对端共享网络给我（我走它的出口）。
+  bool allowShareToMe;
+
+  /// 允许我把网络共享给对端（它走我的出口）。
+  bool allowMeShareTo;
+
+  bool get anyEnabled => allowShareToMe || allowMeShareTo;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'peerId': peerId,
+        'peerName': peerName,
+        'allowShareToMe': allowShareToMe,
+        'allowMeShareTo': allowMeShareTo,
+      };
+
+  static PeerSharePolicy? fromJson(Map<String, dynamic> json) {
+    final id = (json['peerId'] ?? '').toString();
+    if (id.isEmpty) return null;
+    return PeerSharePolicy(
+      peerId: id,
+      peerName: (json['peerName'] ?? '').toString(),
+      allowShareToMe: json['allowShareToMe'] == true,
+      allowMeShareTo: json['allowMeShareTo'] == true,
+    );
+  }
 }
 
 /// 一条本地端口转发规则：本机 [localPort] → 目标 host:port。

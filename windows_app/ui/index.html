@@ -125,6 +125,19 @@ code{
       <span class="muted">目标：</span>
       <select id="target" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:14px"></select>
     </div>
+    <div class="row" style="margin-bottom:12px">
+      <span class="muted">限速：</span>
+      <select id="throttle" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:14px">
+        <option value="0">不限速</option>
+        <option value="8388608">8 MB/s</option>
+        <option value="4194304">4 MB/s</option>
+        <option value="2097152">2 MB/s</option>
+        <option value="1048576">1 MB/s</option>
+        <option value="524288">512 KB/s</option>
+        <option value="262144">256 KB/s</option>
+      </select>
+      <span class="muted" style="margin-left:8px">限制本机传输带宽，避免占满 WiFi</span>
+    </div>
     <div id="drop">
       把文件<b>拖到这里</b>，或点击选择（支持多选）
       <input type="file" id="file" multiple hidden>
@@ -419,7 +432,24 @@ code{
     fetch("/api/open-shared", {method:"POST"}).catch(function(){});
   });
 
-  loadMe(); loadPeers(); loadFiles();
+  function loadThrottle(){
+    fetch("/api/throttle").then(function(r){ return r.json(); }).then(function(d){
+      if (!d || !d.ok) return;
+      var sel = el("throttle");
+      sel.value = String(d.bytesPerSecond || 0);
+      if (sel.value === "") sel.value = "0";
+    }).catch(function(){});
+  }
+
+  loadMe(); loadPeers(); loadFiles(); loadThrottle();
+  // 限速选择：变更即写回本机配置，后续传输立即按新速率走。
+  el("throttle").addEventListener("change", function(){
+    var bps = parseInt(this.value, 10) || 0;
+    fetch("/api/throttle?bps=" + bps, {method:"POST"}).then(function(r){ return r.json(); }).then(function(d){
+      if (d && d.ok){ log("限速已设为 " + (bps > 0 ? bps + " B/s" : "不限速")); }
+      else { log("设置限速失败", "err"); }
+    }).catch(function(e){ log("设置限速失败：" + e, "err"); });
+  });
   setInterval(loadPeers, 5000);
   setInterval(loadFiles, 15000);
 })();
