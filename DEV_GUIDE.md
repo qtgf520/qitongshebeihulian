@@ -281,6 +281,26 @@ android/app/src/main/kotlin/com/qitongshebeihulian/abc/MainActivity.kt   499 行
 - 后台保活（v1.1.0 起）：`MeshForegroundService` 前台服务 START_STICKY + `stopWithTask=false` + `onTaskRemoved` 不自杀，从最近任务划掉 App 后组网继续；是否常驻由设置页「后台运行」开关控制，默认开启前台服务、默认关闭开机自启。唤醒锁默认不持有（中继靠 TCP 心跳、发现靠 UDP 广播），仅用户显式开启保活时持有 PARTIAL_WAKE_LOCK，上限 12 小时。
 - 隐藏多任务栏任务卡片、无线跳频属系统/驱动层能力，App 无法实现，v1.1.0 以「链路自适应（LAN→P2P→中继自动切换）」代替跳频诉求。
 
+### 11.4b 发现层与蓝牙通道（v1.2.0 新增，改动前必看）
+
+**发现层三层兜底**（`discovery.dart`）：
+1. `beaconNow({burst=3})`：一轮广播发 3 轮、轮间 120ms，目标同时含 `255.255.255.255` 与各网卡按掩码算出的子网定向广播。
+2. `scanSubnet(deep:true)`：阶段一逐网段全量单播 UDP 探测（每批 64 IP、批间 25ms），随后 400ms 收包窗口；阶段二 `deep=true` 时逐批（每批 24）HTTP `/api/info` 兜底（600ms 超时）。
+3. `_handleDatagram` 识别 `probe==true` → 立即 `beaconNow(burst:2)` 回广播，对端不必等 HTTP 超时。
+
+**探活与离线判定**（`mesh_controller.dart`）：`_probeTimer` 每 6 秒对全部已知设备真实探活（2 秒超时）。成功刷 `online/rttMs/lastRttMs/failCount=0`；失败 `failCount+1`，**连续 2 次才判离线**。`ip.isEmpty` 的纯蓝牙占位设备跳过 HTTP 探活。
+
+**虚拟 IP**：`10.66.0.0/24`，本机 `10.66.0.1`，对端 FNV-1a 32 位哈希（`0x811C9DC5`/`0x01000193`）映射 `2+(h%253)`。**仅作标识与展示，未建 tun 网卡，数据仍走真实 IP。**
+
+**蓝牙**（`BleMeshChannel.kt`，Service `6ba1c3f0-9d2a-4b7e-8c51-71a3e5f0b901`）：
+- 广播 manufacturer data 截前 24 字节，格式 `qtlink|<id8>|<meshIp>|<port>`；
+- GATT 控制特征（`...b902`）承载完整身份 JSON；对端 `requestIdentity()` 连上读一次即断开，单设备 60 秒内只读一次；
+- 写入时回写本机身份 → 双向握手；
+- `bleDrain` 返回 `{messages, peers}` 双字段并清空缓存；
+- 权限：Android 12+ 需 SCAN/CONNECT/ADVERTISE，走 `bleEnsurePermission`（`REQ_BLE_PERMISSIONS=10023`），`onRequestPermissionsResult` 对两套 requestCode 都用 `grantResults.all` 判定。
+
+**省电红线**：全量子网深扫只在用户点「查找附近设备」时执行；自动模式 45 秒一次轻扫（只广播 + 探活）；BLE 全低功耗档；`autoConnect=false` 时本机完全不主动发包。
+
 ---
 
 ## 12. 变更记录
@@ -288,6 +308,7 @@ android/app/src/main/kotlin/com/qitongshebeihulian/abc/MainActivity.kt   499 行
 - 2026-12-16：创建本指南；完成 Flutter + Android 环境初始化验收（Flutter 3.50.3 stable / Dart 3.14.3 / JDK17 / SDK 36 / arm64 aapt2 / box64 NDK）；升级构建链到 Gradle 9.5.0 + AGP 9.3.1 + Kotlin 2.4.20；建立 Flutter 引擎本地 maven 镜像；修复 aapt2 架构不匹配；接入正式签名（密钥文件在仓库外）；debug APK 构建通过
 - 2026-12-16：交付 v1.0.0「綦桐设备端到端组网」（qtlink）。完成 core 8 文件 / ui 6 文件 / 499 行 Kotlin 原生层 / Manifest 重写；包名改为 `com.qitongshebeihulian.abc`；`flutter analyze` 0 error 0 warning；`flutter test` 20 项全绿（11 单测 + 9 双服务 e2e）；release APK 175.7MB（arm64）签名 v2+v3 校验通过，产物落盘至设备下载目录；新增品牌图标生成脚本 `tools/gen_icon.py`；启动页改品牌深底消除白闪；修复三处隐患（UDP 数据报 drain、后台返回前台 socket 探活重建、WiFi Direct peers 时序）
 - 2026-12-16：交付 v1.1.0「从局域网到全端互通」。新增 `RelayService`（内置 frpc v0.61.1，走 jniLibs 保可执行权限，配置模板经 `frpc verify` 校验通过）、`PortForwardManager`（本机端口→任意 host:port 双向对拷，三重端口冲突校验）、`LinkArbiter`（每 8 秒按 LAN→P2P→中继仲裁，仅变化时记日志防抖）、`StatusBus` + 首页底部状态框（链路/中继/转发/错误数 + 实时日志流，可展开滚动、可清空）、`MeshForegroundService`（START_STICKY + stopWithTask=false + onTaskRemoved 不自杀，connectedDevice 类型，IMPORTANCE_LOW 通知）、`BootReceiver`（开机自启，受 `qtlink_prefs`→`auto_start_on_boot` 控制）、保活/自启/电池白名单 9 个原生方法；设置页新增「跨网络互通 / 内网端口映射 / 后台运行」三区。`flutter analyze` 0 error 0 warning（22 项 info 为既有风格项），`flutter test` 20/20 全绿；release APK 189.7MB（versionCode 2 / versionName 1.1.0，签名与 v1.0.0 一致可覆盖升级）；端到端冒烟：本机 frps + HTTP 服务 + 内置 frpc 打通公网端口回环返回 200。修复两处隐患：转发规则可占用组网自身端口与跨规则重名、中继 localPort 在 `_http.port==0` 时兜底错误。
+- 2026-12-16：交付 v1.2.0「发现可靠性 + 状态实时同步 + 蓝牙组网」。根因修复「点查找找不到设备」：原发现层只有被动监听 UDP 广播，vivo/小米热点与企业 AP 的客户端隔离/多播过滤会直接吞包。改为三层兜底——广播 burst 3 轮 × 120ms（含子网定向广播）+ 逐 IP 单播探测（每批 64）+ HTTP `/api/info` 兜底扫描（每批 24、600ms 超时），对端收到 `probe` 立即回广播。根因修复「连上了但在线列表不刷新」：原 `_sweepPeers` 对 `isManual` 直接 continue 导致 `online` 永不翻转，改为 6 秒真实探活循环 + 连续 2 次失败才判离线。新增组网虚拟 IP（10.66.0.0/24，本机 .1，其余 FNV-1a 映射 2~254，持久化）、机型自动识别（`Build.MODEL` 原生通道，如 V2171A）、自动连接开关（45 秒轻扫/关闭后完全不主动发包）。新建 `BleMeshChannel.kt`（328 行）：BLE 广播身份摘要 + GATT 控制特征承载完整身份 JSON + `requestIdentity()` 客户端回读（60 秒节流）+ 双向握手回写 + 低功耗三档 + 不支持广播机型降级只扫描 + `bleEnsurePermission`（Android 12+ 三项权限，`REQ_BLE_PERMISSIONS=10023`）。UI：发现卡片加本机组网地址/机型、全宽查找按钮（查找中进度圈）、自动发现与蓝牙两个开关；设备卡片叠实时在线绿点、在线/离线色块、组网 IP + 实际 IP 双行、链路/机型/蓝牙信号/时延/文件数。`flutter analyze` 0 error（22 项既有 info），`flutter test` 20/20 全绿。修复自纠 4 处：`Peer.key` 为蓝牙占位设备补唯一性（原会撞 `manual||8089` 导致多设备互相覆盖，并保持既有契约不破坏单测）、纯蓝牙占位设备跳过 HTTP 探活、`_sweepPeers` 对蓝牙设备恢复超时判定、`mesh_controller` 补 `dart:convert` 导入。
 ## 13. 构建踩坑补充（2026-12-16 v1.1.0 实测）
 
 ### AOT snapshotter 在 box64 下堆损坏

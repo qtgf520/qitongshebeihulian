@@ -18,6 +18,10 @@ class LocalIdentity {
     this.name = '',
     this.httpPort = 8089,
     this.discoveryPort = 47777,
+    this.meshIp = '',
+    this.autoConnect = true,
+    this.bleEnabled = true,
+    this.model = '',
   });
 
   String id;
@@ -25,7 +29,31 @@ class LocalIdentity {
   int httpPort;
   int discoveryPort;
 
+  /// 组网虚拟 IP。为空表示尚未分配（首次组网时按身份哈希算）。
+  ///
+  /// 真实 IP 随 WiFi 变化，虚拟 IP 不变，多设备互通靠它做稳定标识：
+  /// 主设备固定 10.66.0.1，其余按 id 哈希分配到 10.66.0.2~254。
+  String meshIp;
+
+  /// 是否允许本机主动发现/连接他人设备。
+  ///
+  /// 关闭后本机只被动应答，不主动广播、不主动扫网、不主动连——
+  /// 适合「只想被别人连、不想自己乱连」的场景。
+  bool autoConnect;
+
+  /// 是否开启蓝牙互补发现通道。
+  ///
+  /// UDP 广播/单播被路由器隔离时，蓝牙是最后一条能「看见对方」的路。
+  /// 关掉可进一步省电（蓝牙扫描比 UDP 更耗电）。
+  bool bleEnabled;
+
+  /// 本机机型（Android 为 Build.MODEL，如 V2171A）。
+  String model;
+
   String get displayName => name.trim().isEmpty ? '设备-${id.substring(0, min(4, id.length))}' : name.trim();
+
+  /// 展示用机型后缀：`设备-1a2b · V2171A`。
+  String get nameWithModel => model.trim().isEmpty ? displayName : '$displayName · ${model.trim()}';
 }
 
 /// 共享文件与身份的持久化 + 目录维护。
@@ -88,6 +116,10 @@ class LocalStore {
       name: (data['name'] ?? '').toString(),
       httpPort: int.tryParse('${data['httpPort']}') ?? 8089,
       discoveryPort: int.tryParse('${data['discoveryPort']}') ?? 47777,
+      meshIp: (data['meshIp'] ?? '').toString(),
+      autoConnect: data['autoConnect'] != false,
+      bleEnabled: data['bleEnabled'] != false,
+      model: (data['model'] ?? '').toString(),
     );
     if (id == null || id.isEmpty) {
       await saveIdentity();
@@ -107,6 +139,10 @@ class LocalStore {
       'name': identity.name,
       'httpPort': identity.httpPort,
       'discoveryPort': identity.discoveryPort,
+      'meshIp': identity.meshIp,
+      'autoConnect': identity.autoConnect,
+      'bleEnabled': identity.bleEnabled,
+      'model': identity.model,
     };
     await f.writeAsString(jsonEncode(data));
   }

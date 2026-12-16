@@ -67,3 +67,4 @@ android/.gradle/
 
 # Android local SDK paths (machine-specific, never commit)
 android/local.properties
+*.bak2_*

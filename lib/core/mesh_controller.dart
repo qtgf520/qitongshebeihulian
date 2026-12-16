@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -46,7 +47,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.1.0';
+  static const String appVersion = '1.2.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -65,6 +66,18 @@ class MeshController extends ChangeNotifier {
 
   Timer? _sweepTimer;
   Timer? _ipRefreshTimer;
+  Timer? _probeTimer;
+  Timer? _autoScanTimer;
+  Timer? _blePollTimer;
+
+  /// 蓝牙通道是否已经拉起。
+  bool _bleUp = false;
+
+  /// 蓝牙能力状态（供 UI 展示诊断：不支持 / 无权限 / 已开启）。
+  String _bleNote = '';
+
+  /// 主动查找/扫网进行中（防止重复触发叠加耗电）。
+  bool _scanning = false;
 
   // ------------------------------------------------- 状态总线 / 链路 / 中继
 
@@ -157,6 +170,18 @@ class MeshController extends ChangeNotifier {
   bool get p2pSupported => _p2p['supported'] == true;
   bool get p2pConnected => _p2p['connected'] == true;
 
+  /// 主动查找/扫网进行中（UI 显示进度用）。
+  bool get scanning => _scanning;
+
+  /// 是否允许本机主动发现/连接附近设备。
+  bool get autoConnect => identity.autoConnect;
+
+  /// 本机组网虚拟 IP（如 10.66.0.1）。
+  String get meshIp => identity.meshIp;
+
+  /// 本机机型（如 V2171A）。
+  String get deviceModel => identity.model;
+
   // ------------------------------------------------------------- lifecycle
 
   Future<void> init() async {
@@ -188,6 +213,42 @@ class MeshController extends ChangeNotifier {
         unawaited(_refreshIps());
       });
 
+      // 机型 + 虚拟 IP：机型用于「按机型区分设备」，虚拟 IP 用于多设备稳定互通。
+      try {
+        final model = await _native.deviceModel();
+        if (model.isNotEmpty && identity.model != model) {
+          identity.model = model;
+          await store.saveIdentity();
+        }
+      } catch (_) {}
+      if (identity.meshIp.isEmpty) {
+        identity.meshIp = _meshIpFor(identity.id);
+        await store.saveIdentity();
+      }
+
+      // 探活循环：每 6 秒真实探一次所有已知设备，刷新在线状态与 rtt。
+      // 这是「已连接但在线列表不同步」的根治点。
+      _probeTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+        unawaited(_probeAllPeers());
+      });
+
+      // 自动发现（省电策略）：
+      // - 每 45 秒一次「轻量探测」：只发广播 burst + 探活已知设备，不扫网，几乎不耗电；
+      // - 全量子网深扫只在用户点「查找设备」时执行。
+      // 开关关闭时本机完全不主动发包，只被动应答别人的广播。
+      if (identity.autoConnect) {
+        unawaited(scanNearby(deep: false));
+        _autoScanTimer = Timer.periodic(const Duration(seconds: 45), (_) {
+          if (identity.autoConnect) unawaited(scanNearby(deep: false));
+        });
+      }
+
+      // 蓝牙互补发现通道：UDP 被路由器隔离时的最后一条路。
+      // 开关打开才拉起；拉不起来（无权限/机型不支持）只降级不报错。
+      if (identity.bleEnabled) {
+        unawaited(_bootBle());
+      }
+
       // 启动链路仲裁 + 中继 + 转发规则
       arbiter.start();
       await _bootRelay();
@@ -211,6 +272,10 @@ class MeshController extends ChangeNotifier {
   void dispose() {
     _sweepTimer?.cancel();
     _ipRefreshTimer?.cancel();
+    _probeTimer?.cancel();
+    _autoScanTimer?.cancel();
+    _blePollTimer?.cancel();
+    if (_bleUp) unawaited(_native.bleStop());
     arbiter.dispose();
     unawaited(_forwarder.stopAll());
     unawaited(_relay.dispose());
@@ -257,6 +322,9 @@ class MeshController extends ChangeNotifier {
         advertisedIps: peer.advertisedIps,
         lastSeen: DateTime.now(),
         online: true,
+        failCount: 0,
+        model: peer.model.isNotEmpty ? peer.model : old.model,
+        meshIp: peer.meshIp.isNotEmpty ? peer.meshIp : old.meshIp,
       );
     } else {
       _peers.add(peer);
@@ -269,8 +337,9 @@ class MeshController extends ChangeNotifier {
     var changed = false;
     for (var i = 0; i < _peers.length; i++) {
       final p = _peers[i];
-      // 手动设备不因广播超时掉线，它的在线与否由探活决定。
-      if (p.isManual) continue;
+      // 手动设备不因广播超时掉线，它的在线与否由探活循环决定；
+      // 但纯蓝牙占位设备（无 IP）只能靠蓝牙轮询续命，超时同样要判离线。
+      if (p.isManual && p.bleAddress.isEmpty) continue;
       final stale = now.difference(p.lastSeen) > peerTimeout;
       if (p.online && stale) {
         _peers[i] = p.copyWith(online: false);
@@ -278,6 +347,321 @@ class MeshController extends ChangeNotifier {
       }
     }
     if (changed) _notify();
+  }
+
+  // ------------------------------------------------------- 探活 / 主动查找
+
+  /// 周期性探活所有已知设备（修复「连接了但在线列表不刷新」）。
+  ///
+  /// 对每个设备真实 GET /api/info：
+  /// - 成功 → online=true、刷新 rtt、清空失败计数、更新时间；
+  /// - 失败 → failCount+1，连续 2 次失败判离线（避免一次抖动就翻脸）。
+  Future<void> _probeAllPeers() async {
+    if (_peers.isEmpty) return;
+    final snapshot = List<Peer>.of(_peers);
+    var changed = false;
+    for (final p in snapshot) {
+      final idx = _peers.indexWhere((e) => e.key == p.key);
+      if (idx < 0) continue;
+      // 纯蓝牙发现、IP 还没拿到的设备不参与 HTTP 探活：
+      // 它由蓝牙轮询持续续命，等 GATT 回读身份拿到 IP 才纳入探活。
+      if (p.ip.isEmpty) continue;
+      final sw = Stopwatch()..start();
+      final info = await _discovery.probe(
+        p.ip,
+        p.port,
+        mode: p.mode,
+        timeout: const Duration(seconds: 2),
+      );
+      sw.stop();
+      final cur = _peers[idx];
+      if (info != null) {
+        _peers[idx] = cur.copyWith(
+          online: true,
+          lastSeen: DateTime.now(),
+          failCount: 0,
+          rttMs: sw.elapsedMilliseconds,
+          lastRttMs: sw.elapsedMilliseconds,
+          name: info.name,
+          model: info.model.isNotEmpty ? info.model : cur.model,
+          meshIp: info.meshIp.isNotEmpty ? info.meshIp : cur.meshIp,
+          platform: info.platform,
+          fileCount: info.fileCount,
+          advertisedIps: info.advertisedIps,
+        );
+        if (!cur.online) changed = true;
+      } else {
+        final fails = cur.failCount + 1;
+        // 连续 2 次探活失败才判离线；第一次失败只记数，防止网络抖动误判。
+        final offline = fails >= 2;
+        _peers[idx] = cur.copyWith(
+          failCount: fails,
+          online: offline ? false : cur.online,
+        );
+        if (cur.online && offline) changed = true;
+      }
+    }
+    if (changed) _notify();
+  }
+
+  // ------------------------------------------------------------ 蓝牙通道
+
+  /// 蓝牙是否已拉起（UI 诊断用）。
+  bool get bleUp => _bleUp;
+
+  /// 是否启用蓝牙互补发现通道（持久化开关）。
+  bool get bleEnabled => identity.bleEnabled;
+
+  /// 蓝牙通道状态说明（不支持 / 缺权限 / 已开启）。
+  String get bleNote => _bleNote;
+
+  /// 拉起蓝牙发现通道：先要权限，再广播本机身份 + 开始扫描。
+  ///
+  /// 拉不起来只降级（`_bleNote` 写明原因），绝不影响局域网主链路。
+  Future<void> _bootBle() async {
+    if (_bleUp) return;
+    try {
+      final granted = await _native.bleEnsurePermission();
+      if (!granted) {
+        _bleNote = '未授权蓝牙（可在系统设置里授予「附近的设备」）';
+        _notify();
+        return;
+      }
+      final st = await _native.bleState();
+      if (st['supported'] != true) {
+        _bleNote = '本机不支持低功耗蓝牙';
+        _notify();
+        return;
+      }
+      final adv = 'qtlink|${identity.id.substring(0, identity.id.length.clamp(0, 8))}'
+          '|${identity.meshIp}|${identity.httpPort}';
+      // 完整身份给 GATT 控制特征，对端连上能拿到名字/IP/机型。
+      final full = jsonEncode({
+        'id': identity.id,
+        'name': identity.displayName,
+        'port': identity.httpPort,
+        'ips': ips.map((e) => e.address).toList(growable: false),
+        'platform': Platform.operatingSystem,
+        'model': identity.model,
+        'meshIp': identity.meshIp,
+      });
+      final res = await _native.bleStart(adv, fullPayload: full);
+      _bleUp = true;
+      final canAdv = res['advertising'] == true;
+      final canScan = res['scanning'] == true;
+      _bleNote = canAdv && canScan
+          ? '蓝牙通道已开启（可被发现 + 可发现他人）'
+          : canScan
+              ? '蓝牙只扫描（本机不支持外设广播）'
+              : canAdv
+                  ? '蓝牙只广播（扫描被系统限制）'
+                  : '蓝牙启动失败，已回退局域网';
+      // 蓝牙复用低功耗模式，3 秒轮询一次收到的身份，几乎不耗电。
+      _blePollTimer?.cancel();
+      _blePollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        unawaited(_drainBle());
+      });
+    } catch (e) {
+      _bleNote = '蓝牙初始化异常：$e';
+    }
+    _notify();
+  }
+
+  /// 取走蓝牙收到的设备发现与身份消息，合入 peer 列表。
+  ///
+  /// 蓝牙只能告诉我们「附近有这个 id」，IP 未知 —— 拿到 id 后立刻用
+  /// 局域网 HTTP 去探一次（多网卡时逐个候选 IP 试），探到就补全成正常设备。
+  Future<void> _drainBle() async {
+    if (!_bleUp) return;
+    Map<String, dynamic> raw;
+    try {
+      raw = await _native.bleDrain();
+    } catch (_) {
+      return;
+    }
+    final peers = (raw['peers'] as List<dynamic>? ?? const <dynamic>[]);
+    var changed = false;
+    for (final item in peers) {
+      if (item is! Map) continue;
+      final addr = (item['address'] ?? '').toString();
+      final meshIp = (item['meshIp'] ?? '').toString();
+      final port = int.tryParse('${item['port']}') ?? identity.httpPort;
+      final idShort = (item['idShort'] ?? '').toString();
+      final rssi = int.tryParse('${item['rssi']}') ?? 0;
+      // 已知 meshIp 的设备可反查已有 peer；否则靠 GATT 回读的完整身份补 id。
+      Peer? known;
+      for (final p in _peers) {
+        if ((meshIp.isNotEmpty && p.meshIp == meshIp) ||
+            (idShort.isNotEmpty && p.id.startsWith(idShort))) {
+          known = p;
+          break;
+        }
+      }
+      if (known != null) {
+        final idx = _peers.indexOf(known);
+        _peers[idx] = known.copyWith(
+          bleAddress: addr,
+          rssi: rssi,
+          lastSeen: DateTime.now(),
+          mode: known.mode == LinkMode.lan ? LinkMode.ble : known.mode,
+        );
+        changed = true;
+      } else if (meshIp.isNotEmpty) {
+        // 蓝牙先见到、IP 还未知：先占位登记，探活循环会尝试补全真实 IP。
+        _peers.add(Peer(
+          id: idShort.isNotEmpty ? 'ble-$idShort' : 'ble-$addr',
+          name: '蓝牙设备-${idShort.isEmpty ? addr : idShort}',
+          ip: '',
+          port: port,
+          platform: '',
+          mode: LinkMode.ble,
+          meshIp: meshIp,
+          bleAddress: addr,
+          rssi: rssi,
+          isManual: true,
+        ));
+        changed = true;
+      }
+    }
+    // GATT 回读的完整身份（JSON）——能直接补全 ip/name/model。
+    final msgs = (raw['messages'] as List<dynamic>? ?? const <dynamic>[]);
+    for (final m in msgs) {
+      final text = m.toString().trim();
+      if (text.isEmpty) continue;
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is! Map) continue;
+        final id = (decoded['id'] ?? '').toString();
+        if (id.isEmpty || id == identity.id) continue;
+        final remoteIps = (decoded['ips'] as List<dynamic>? ?? const <dynamic>[])
+            .map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false);
+        final port = int.tryParse('${decoded['port']}') ?? identity.httpPort;
+        // 有 IP 就用 IP 探一次，拿最全的信息（顺便验证真能通）。
+        Peer? probed;
+        for (final h in remoteIps) {
+          probed = await _discovery.probe(h, port,
+              mode: LinkMode.ble, timeout: const Duration(seconds: 2));
+          if (probed != null) break;
+        }
+        final peer = probed ??
+            Peer(
+              id: id,
+              name: (decoded['name'] ?? '蓝牙设备').toString(),
+              ip: remoteIps.isNotEmpty ? remoteIps.first : '',
+              port: port,
+              platform: (decoded['platform'] ?? '').toString(),
+              mode: LinkMode.ble,
+              advertisedIps: remoteIps,
+              model: (decoded['model'] ?? '').toString(),
+              meshIp: (decoded['meshIp'] ?? '').toString(),
+            );
+        _onPeerBeacon(peer, fromBeacon: true);
+        changed = true;
+      } catch (_) {}
+    }
+    if (changed) _notify();
+  }
+
+  /// 开关：是否启用蓝牙互补发现通道。
+  Future<void> setBleEnabled(bool enable) async {
+    identity.bleEnabled = enable;
+    await store.saveIdentity();
+    if (enable) {
+      await _bootBle();
+    } else {
+      _blePollTimer?.cancel();
+      _blePollTimer = null;
+      if (_bleUp) {
+        try {
+          await _native.bleStop();
+        } catch (_) {}
+      }
+      _bleUp = false;
+      _bleNote = '蓝牙通道已关闭';
+    }
+    _notify();
+  }
+
+  /// 主动查找附近设备（用户点「查找设备」或自动发现触发）。
+  ///
+  /// 三段式：① 广播 burst 唤醒对端；② 子网单播 + HTTP 扫网；
+  /// ③ 探活已连接设备刷新在线状态。返回本次新发现数量。
+  Future<int> scanNearby({bool deep = true}) async {
+    if (_scanning) return 0;
+    _scanning = true;
+    _statusText = deep ? '正在查找附近设备…' : '正在刷新在线设备…';
+    _notify();
+    final before = _peers.length;
+    try {
+      await _discovery.beaconNow(burst: 3);
+      await _discovery.scanSubnet(onFound: (peer) {
+        _onPeerBeacon(peer, fromBeacon: true);
+      }, deep: deep);
+      // 蓝牙通道：先在附近"看一眼"，能发现 UDP 被隔离的对端。
+      if (identity.bleEnabled) {
+        if (!_bleUp) await _bootBle();
+        await _drainBle();
+      }
+      await _probeAllPeers();
+      // 自动连接：开关打开时，对新发现的非手动设备立即建连
+      if (identity.autoConnect) {
+        await _autoConnectPeers();
+      }
+      final added = _peers.length - before;
+      _statusText = added > 0
+          ? '发现 $added 台新设备 · 共 ${_peers.length} 台'
+          : '扫描完成 · 在线 ${onlinePeers.length}/${_peers.length} 台';
+      return added;
+    } finally {
+      _scanning = false;
+      _notify();
+    }
+  }
+
+  /// 自动连接：把所有在线但尚未"已连接"的设备标记为主设备角色。
+  ///
+  /// 这里不主动创建 TCP 连接（组网是能力型，不需要常连接），
+  /// 只做身份确认 + 虚拟 IP 互通，把 peer 标记为「已互联」。
+  Future<void> _autoConnectPeers() async {
+    var any = false;
+    for (var i = 0; i < _peers.length; i++) {
+      final p = _peers[i];
+      if (!p.online || p.isManual) continue;
+      if (p.meshIp.isEmpty) {
+        _peers[i] = p.copyWith(meshIp: _meshIpFor(p.id));
+        any = true;
+      }
+    }
+    if (any) _notify();
+  }
+
+  /// 按身份哈希生成稳定的组网虚拟 IP（10.66.0.x）。
+  ///
+  /// 主设备固定 10.66.0.1（本机若是被连方则按哈希），其余 2~254。
+  String _meshIpFor(String id) {
+    // 主设备（本机）固定 10.66.0.1；其余设备按身份哈希落在 2~254。
+    if (id == identity.id) return '10.66.0.1';
+    // FNV-1a 32 位哈希，稳定且分散；映射到 2..254 避免与主机 .1 撞号。
+    var h = 0x811C9DC5;
+    for (final c in id.codeUnits) {
+      h ^= c;
+      h = (h * 0x01000193) & 0xFFFFFFFF;
+    }
+    final n = 2 + (h % 253);
+    return '10.66.0.$n';
+  }
+
+  /// 开关：是否允许本机主动发现/连接附近设备。
+  Future<void> setAutoConnect(bool enable) async {
+    identity.autoConnect = enable;
+    await store.saveIdentity();
+    _statusText = enable ? '已开启自动连接（本机会主动查找并连接设备）' : '已关闭自动连接（本机只被动应答）';
+    _notify();
+    if (enable) {
+      unawaited(scanNearby(deep: false));
+    }
   }
 
   void _onIncomingFile(String name, int size) {

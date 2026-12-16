@@ -129,7 +129,17 @@ class Peer {
     this.relayHost = '',
     this.relayPort = 0,
     this.rttMs = 0,
-  }) : lastSeen = lastSeen ?? DateTime.now();
+    this.meshIp = '',
+    this.model = '',
+    this.isHost = false,
+    int? lastRttMs,
+    int? failCount,
+    this.sharedNet = false,
+    this.bleAddress = '',
+    this.rssi = 0,
+  })  : lastSeen = lastSeen ?? DateTime.now(),
+        lastRttMs = lastRttMs ?? rttMs,
+        failCount = failCount ?? 0;
 
   final String id;
   String name;
@@ -142,6 +152,34 @@ class Peer {
   List<String> advertisedIps;
   int fileCount;
   bool isManual;
+
+  /// 组网虚拟 IP（如 10.66.0.2）。
+  ///
+  /// 设备真实 IP 会随 WiFi 切换而变（192.168.1.x → 192.168.43.x），
+  /// 虚拟 IP 由组网层按身份哈希分配且持久化，多设备互通时用它做
+  /// 稳定标识，UI 上也更好认：主设备 10.66.0.1，被连设备 10.66.0.2…
+  String meshIp;
+
+  /// 对端机型（如 V2171A），用于「按机型区分设备」。
+  String model;
+
+  /// 本机是否为组网主设备（主动连的一方）。
+  bool isHost;
+
+  /// 最近一次探活时延（毫秒），0 表示尚未探活成功。
+  int lastRttMs;
+
+  /// 连续探活失败次数，达到阈值判离线。
+  int failCount;
+
+  /// 是否共享了网络给本机（被连方对主设备共享上网）。
+  bool sharedNet;
+
+  /// 蓝牙设备 MAC（仅 BLE 发现时填写，如 `AA:BB:CC:DD:EE:FF`）。
+  String bleAddress;
+
+  /// BLE 信号强度（dBm，0 表示未知），约 -30 很近、-90 很远。
+  int rssi;
 
   /// 中继通道：对端在公网中继上的可达域名/IP。
   String relayHost;
@@ -156,7 +194,13 @@ class Peer {
   String get reachableEndpoint =>
       relayHost.isNotEmpty && relayPort > 0 ? '$relayHost:$relayPort' : endpoint;
 
-  String get key => isManual ? 'manual|$ip|$port' : '$id|$ip|$port';
+  String get key => isManual
+      // 蓝牙占位设备还没有真实 IP，用 bleAddress + id 保证唯一，
+      // 否则多台蓝牙设备会算出同一个 key（manual||8089）互相覆盖。
+      ? (ip.isEmpty
+          ? 'manual|ble:$bleAddress|$port|$id'
+          : 'manual|$ip|$port')
+      : '$id|$ip|$port';
 
   Peer copyWith({
     String? name,
@@ -172,6 +216,14 @@ class Peer {
     String? relayHost,
     int? relayPort,
     int? rttMs,
+    String? meshIp,
+    String? model,
+    bool? isHost,
+    int? lastRttMs,
+    int? failCount,
+    bool? sharedNet,
+    String? bleAddress,
+    int? rssi,
   }) {
     return Peer(
       id: id,
@@ -188,6 +240,14 @@ class Peer {
       relayHost: relayHost ?? this.relayHost,
       relayPort: relayPort ?? this.relayPort,
       rttMs: rttMs ?? this.rttMs,
+      meshIp: meshIp ?? this.meshIp,
+      model: model ?? this.model,
+      isHost: isHost ?? this.isHost,
+      lastRttMs: lastRttMs ?? this.lastRttMs,
+      failCount: failCount ?? this.failCount,
+      sharedNet: sharedNet ?? this.sharedNet,
+      bleAddress: bleAddress ?? this.bleAddress,
+      rssi: rssi ?? this.rssi,
     );
   }
 }
@@ -203,6 +263,8 @@ class RemoteDeviceInfo {
     required this.fileCount,
     required this.uptimeSeconds,
     required this.version,
+    this.model = '',
+    this.meshIp = '',
   });
 
   final String id;
@@ -213,6 +275,12 @@ class RemoteDeviceInfo {
   final int fileCount;
   final int uptimeSeconds;
   final String version;
+
+  /// 对端机型（如 V2171A）。
+  final String model;
+
+  /// 对端组网虚拟 IP。
+  final String meshIp;
 
   factory RemoteDeviceInfo.fromJson(Map<String, dynamic> json) {
     return RemoteDeviceInfo(
@@ -226,6 +294,8 @@ class RemoteDeviceInfo {
       fileCount: int.tryParse('${json['fileCount']}') ?? 0,
       uptimeSeconds: int.tryParse('${json['uptime']}') ?? 0,
       version: (json['version'] ?? '').toString(),
+      model: (json['model'] ?? '').toString(),
+      meshIp: (json['meshIp'] ?? '').toString(),
     );
   }
 }

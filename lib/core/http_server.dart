@@ -165,6 +165,8 @@ class QtHttpServer {
       'version': version,
       'rev': protocolRev,
       'uptime': _uptimeSeconds(),
+      'model': id.model,
+      'meshIp': id.meshIp,
     });
   }
 
@@ -178,6 +180,10 @@ class QtHttpServer {
                 'port': p.port,
                 'mode': p.mode.wire,
                 'platform': p.platform,
+                'model': p.model,
+                'meshIp': p.meshIp,
+                'online': p.online,
+                'rtt': p.lastRttMs,
               })
           .toList(growable: false),
     });

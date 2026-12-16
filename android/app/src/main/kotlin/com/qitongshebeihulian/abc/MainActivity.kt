@@ -38,6 +38,7 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL = "com.qitongshebeihulian.abc/native"
         private const val REQ_PICK_FILES = 10021
         private const val REQ_PERMISSIONS = 10022
+        private const val REQ_BLE_PERMISSIONS = 10023
     }
 
     private val io = Executors.newSingleThreadExecutor()
@@ -50,6 +51,20 @@ class MainActivity : FlutterActivity() {
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var lastPeers: List<WifiP2pDevice> = emptyList()
     private var p2pReceiver: BroadcastReceiver? = null
+
+    /// 蓝牙（BLE）发现与控制通道；延迟初始化，构造时绑定回调。
+    private val ble: BleMeshChannel by lazy {
+        BleMeshChannel(applicationContext) { peer ->
+            // BLE 发现的对端先缓存，Flutter 侧通过 bleDrain / 扫描结果拉取。
+            lastBlePeers.add(peer)
+            if (lastBlePeers.size > 64) {
+                lastBlePeers.subList(0, 32).clear()
+            }
+        }
+    }
+
+    /// BLE 扫描到的最近对端（滚动保留最多 64 条）。
+    private val lastBlePeers = java.util.concurrent.CopyOnWriteArrayList<Map<String, Any?>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -116,6 +131,7 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "filesDir" -> result.success(filesDir)
                     "nativeLibDir" -> result.success(applicationInfo.nativeLibraryDir)
+                    "deviceModel" -> result.success(Build.MODEL ?: "")
                     "localAddresses" -> localAddresses(result)
                     "networkInfo" -> networkInfo(result)
                     "p2pStatus" -> p2pStatus(result)
@@ -164,6 +180,27 @@ class MainActivity : FlutterActivity() {
                     )
                     "requestIgnoreBattery" -> result.success(requestIgnoreBattery())
                     "isIgnoringBattery" -> result.success(isIgnoringBattery())
+                    "bleState" -> result.success(ble.state())
+                    "bleEnsurePermission" -> ensureBlePermission(result)
+                    "bleStart" -> {
+                        val payload = call.argument<String>("payload") ?: ""
+                        val full = call.argument<String>("fullPayload") ?: payload
+                        val adv = ble.startAdvertising(payload, full)
+                        val scan = ble.startScanning()
+                        result.success(mapOf("advertising" to adv, "scanning" to scan))
+                    }
+                    "bleStop" -> {
+                        ble.stopAdvertising()
+                        ble.stopScanning()
+                        result.success(true)
+                    }
+                    "bleScan" -> result.success(ble.startScanning())
+                    "bleDrain" -> {
+                        val msgs = ble.drainInbound()
+                        val peers = ArrayList<Map<String, Any?>>(lastBlePeers)
+                        lastBlePeers.clear()
+                        result.success(mapOf("messages" to msgs, "peers" to peers))
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -172,6 +209,10 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         try {
             p2pReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Throwable) {
+        }
+        try {
+            ble.dispose()
         } catch (_: Throwable) {
         }
         p2pReceiver = null
@@ -276,6 +317,35 @@ class MainActivity : FlutterActivity() {
         }
         try {
             requestPermissions(perms, REQ_PERMISSIONS)
+        } catch (_: Throwable) {
+            pendingPermResult = null
+            result.success(false)
+        }
+    }
+
+    /// 蓝牙运行时权限（Android 12+ 需 SCAN/CONNECT/ADVERTISE 三项）。
+    /// 返回 true 表示已具备或申请后授予（旧系统直接 true）。
+    private fun ensureBlePermission(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            result.success(true)
+            return
+        }
+        val perms = arrayOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.BLUETOOTH_ADVERTISE,
+        )
+        val allGranted = perms.all {
+            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (allGranted) {
+            result.success(true)
+            return
+        }
+        pendingPermResult?.success(false)
+        pendingPermResult = result
+        try {
+            requestPermissions(perms, REQ_BLE_PERMISSIONS)
         } catch (_: Throwable) {
             pendingPermResult = null
             result.success(false)
@@ -631,11 +701,11 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_PERMISSIONS) {
+        if (requestCode == REQ_PERMISSIONS || requestCode == REQ_BLE_PERMISSIONS) {
             val res = pendingPermResult
             pendingPermResult = null
             val granted = grantResults.isNotEmpty() &&
-                grantResults[0] == PackageManager.PERMISSION_GRANTED
+                grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             res?.success(granted)
         }
     }

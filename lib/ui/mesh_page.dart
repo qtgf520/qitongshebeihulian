@@ -43,7 +43,9 @@ class _MeshPageState extends State<MeshPage> {
               _statusBar(),
               const QtSectionTitle('本机网络'),
               _selfCard(),
-              const QtSectionTitle('在线设备'),
+              const QtSectionTitle('发现与连接'),
+              _discoverCard(),
+              QtSectionTitle('在线设备（${c.onlinePeers.length}/${c.peers.length}）'),
               _peersCard(),
               const QtSectionTitle('附近设备（WiFi 直连）'),
               _p2pCard(),
@@ -200,71 +202,196 @@ class _MeshPageState extends State<MeshPage> {
 
   Widget _kv(String k, String v) => QtKv(label: k, value: v);
 
+  /// 发现与连接：一键查找设备 + 自动连接开关 + 本机虚拟 IP。
+  Widget _discoverCard() {
+    final scanning = c.scanning;
+    return QtCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.travel_explore, size: 18, color: QtColors.cyan),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '本机组网地址 ${c.meshIp.isEmpty ? "未分配" : c.meshIp}'
+                  '${c.deviceModel.isEmpty ? "" : " · ${c.deviceModel}"}',
+                  style: const TextStyle(fontSize: 12, color: QtColors.textMuted),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: scanning ? null : _doScan,
+              icon: scanning
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : const Icon(Icons.search, size: 18),
+              label: Text(scanning ? '查找中…' : '查找附近设备'),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: c.autoConnect,
+                  onChanged: (v) async {
+                    await c.setAutoConnect(v);
+                    if (v) await _doScan(light: true);
+                  },
+                  title: const Text('自动发现并连接', style: TextStyle(fontSize: 13)),
+                  subtitle: Text(
+                    c.autoConnect
+                        ? '已开启：每 45 秒轻量探测，自动连新设备（省电）'
+                        : '已关闭：本机不主动发包，只被动应答',
+                    style: const TextStyle(fontSize: 11, color: QtColors.textMuted),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            value: c.bleEnabled,
+            onChanged: (v) async {
+              await c.setBleEnabled(v);
+              if (mounted) setState(() {});
+            },
+            title: const Text('蓝牙互补发现', style: TextStyle(fontSize: 13)),
+            subtitle: Text(
+              c.bleNote.isEmpty
+                  ? '局域网被路由隔离时走蓝牙找设备（低功耗扫描）'
+                  : c.bleNote,
+              style: const TextStyle(fontSize: 11, color: QtColors.textMuted),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _doScan({bool light = false}) async {
+    final added = await c.scanNearby(deep: !light);
+    if (!mounted) return;
+    await _toast(
+      added > 0 ? '发现 $added 台新设备' : '未发现新设备（已刷新在线状态）',
+      error: added == 0,
+    );
+  }
+
   Widget _peersCard() {
     final peers = c.peers;
     return QtCard(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: peers.isEmpty
-          ? const QtEmpty(
+          ? QtEmpty(
               icon: Icons.devices_other,
-              text: '还没有发现其他设备',
-              hint: '两台设备连同一 WiFi，或搜索附近设备、手动输入 IP',
+              text: c.scanning ? '正在查找附近设备…' : '还没有发现其他设备',
+              hint: '点上方「查找附近设备」，或确认两台设备连同一 WiFi',
             )
           : Column(
-              children: peers
-                  .map(
-                    (p) => ListTile(
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-                      leading: Container(
-                        width: 38,
-                        height: 38,
-                        decoration: BoxDecoration(
-                          color: p.online
-                              ? QtColors.cyan.withValues(alpha: 0.16)
-                              : QtColors.surfaceAlt,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          p.mode == LinkMode.p2p ? Icons.leak_add : Icons.smartphone,
-                          size: 19,
-                          color: p.online ? QtColors.cyan : QtColors.textMuted,
-                        ),
-                      ),
-                      title: Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              p.name,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                            decoration: BoxDecoration(
-                              color: QtColors.surfaceAlt,
-                              borderRadius: BorderRadius.circular(5),
-                            ),
-                            child: Text(
-                              p.mode.label,
-                              style: const TextStyle(fontSize: 10, color: QtColors.textMuted),
-                            ),
-                          ),
-                        ],
-                      ),
-                      subtitle: Text(
-                        '${p.endpoint} · ${p.online ? "在线" : "离线"}',
-                        style: const TextStyle(fontSize: 12, color: QtColors.textMuted),
-                      ),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.more_horiz, color: QtColors.textMuted),
-                        onPressed: () => _peerSheet(p),
-                      ),
-                    ),
-                  )
-                  .toList(growable: false),
+              children: peers.map((p) => _peerTile(p)).toList(growable: false),
             ),
+    );
+  }
+
+  Widget _peerTile(Peer p) {
+    final online = p.online;
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      leading: Stack(
+        alignment: Alignment.bottomRight,
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: online ? QtColors.cyan.withValues(alpha: 0.16) : QtColors.surfaceAlt,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              p.mode == LinkMode.p2p ? Icons.leak_add : Icons.smartphone,
+              size: 20,
+              color: online ? QtColors.cyan : QtColors.textMuted,
+            ),
+          ),
+          // 实时在线小绿点：探活循环 6 秒一刷，状态看得见
+          Container(
+            width: 11,
+            height: 11,
+            decoration: BoxDecoration(
+              color: online ? QtColors.success : QtColors.textMuted,
+              shape: BoxShape.circle,
+              border: Border.all(color: QtColors.surface, width: 2),
+            ),
+          ),
+        ],
+      ),
+      title: Row(
+        children: [
+          Flexible(
+            child: Text(
+              p.name,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+            decoration: BoxDecoration(
+              color: online
+                  ? QtColors.success.withValues(alpha: 0.16)
+                  : QtColors.surfaceAlt,
+              borderRadius: BorderRadius.circular(5),
+            ),
+            child: Text(
+              online ? '在线' : '离线',
+              style: TextStyle(
+                fontSize: 10,
+                color: online ? QtColors.success : QtColors.textMuted,
+              ),
+            ),
+          ),
+        ],
+      ),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: 3),
+          Text(
+            '组网 ${p.meshIp.isEmpty ? "—" : p.meshIp}  ·  '
+            '${p.ip.isEmpty ? "IP 待补全（蓝牙已见）" : "实际 ${p.endpoint}"}',
+            style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            [
+              p.mode.label,
+              if (p.model.isNotEmpty) p.model,
+              if (p.bleAddress.isNotEmpty) '蓝牙 ${p.rssi}dBm',
+              if (online && p.lastRttMs > 0) '${p.lastRttMs}ms',
+              if (p.online && p.fileCount > 0) '${p.fileCount} 个文件',
+            ].join(' · '),
+            style: const TextStyle(fontSize: 11, color: QtColors.textMuted),
+          ),
+        ],
+      ),
+      trailing: IconButton(
+        icon: const Icon(Icons.more_horiz, color: QtColors.textMuted),
+        onPressed: () => _peerSheet(p),
+      ),
     );
   }
 

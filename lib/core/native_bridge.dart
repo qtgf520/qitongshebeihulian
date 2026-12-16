@@ -72,6 +72,51 @@ class NativeBridge {
     return raw.map((k, v) => MapEntry(k.toString(), v));
   }
 
+  /// 本机机型（Android 为 Build.MODEL，如 V2171A）。
+  Future<String> deviceModel() async {
+    final v = await _invoke<String>('deviceModel');
+    return (v ?? '').trim();
+  }
+
+  // ------------------------------------------------------------ 蓝牙通道
+
+  /// 蓝牙通道当前状态（支持 / 可广播 / 有权限 / 广播中 / 扫描中）。
+  Future<Map<String, dynamic>> bleState() async {
+    final raw = await _invoke<Map<dynamic, dynamic>>('bleState');
+    if (raw == null) return <String, dynamic>{};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 蓝牙运行时权限（Android 12+ 需 SCAN/CONNECT/ADVERTISE），返回是否已授予。
+  Future<bool> bleEnsurePermission() async =>
+      await _invoke<bool>('bleEnsurePermission') ?? false;
+
+  /// 启动蓝牙广播 + 扫描；[payload] 形如 `qtlink|<id8>|<meshIp>|<port>`。
+  ///
+  /// [fullPayload] 是完整身份 JSON，写在 GATT 控制特征里供对端读取
+  /// （广播包只有 24 字节容量，装不下名字/IP/机型）。
+  Future<Map<String, dynamic>> bleStart(String payload, {String fullPayload = ''}) async {
+    final raw = await _invoke<Map<dynamic, dynamic>>('bleStart', {
+      'payload': payload,
+      'fullPayload': fullPayload.isEmpty ? payload : fullPayload,
+    });
+    if (raw == null) return <String, dynamic>{};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 停止蓝牙广播与扫描。
+  Future<bool> bleStop() async => await _invoke<bool>('bleStop') ?? false;
+
+  /// 只开扫描（接收他人广播），不开广播。
+  Future<bool> bleScan() async => await _invoke<bool>('bleScan') ?? false;
+
+  /// 取走蓝牙收到的身份消息与扫描到的设备（取完即清空，避免重复处理）。
+  Future<Map<String, dynamic>> bleDrain() async {
+    final raw = await _invoke<Map<dynamic, dynamic>>('bleDrain');
+    if (raw == null) return <String, dynamic>{};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
   /// WiFi Direct 状态（支持 / 已连 / 本机 P2P 地址）。
   Future<Map<String, dynamic>> p2pStatus() async {
     final raw = await _invoke<Map<dynamic, dynamic>>('p2pStatus');
