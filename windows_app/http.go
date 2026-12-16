@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -80,7 +81,10 @@ func (h *HTTPServer) writeJSON(w http.ResponseWriter, v any, code int) {
 func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("x-qtlink-rev", "1")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "content-type,x-qtlink-rev")
+	w.Header().Set("Access-Control-Allow-Headers",
+		"content-type,x-qtlink-rev,x-qtlink-total,range,x-qtlink-pin")
+	w.Header().Set("Access-Control-Expose-Headers",
+		"content-range,content-length,x-qtlink-rev")
 	w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -88,9 +92,13 @@ func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/", "/index.html":
-		h.page(w)
+		h.serveConsole(w)
 	case "/api/ping":
 		h.writeJSON(w, map[string]any{"ok": true, "rev": 1}, 200)
+	case "/api/scan":
+		h.scanNow(w, r)
+	case "/api/open-shared":
+		h.openShared(w, r)
 	case "/api/info":
 		h.info(w)
 	case "/api/files":
@@ -99,6 +107,8 @@ func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 		h.download(w, r)
 	case "/api/upload", "/api/push":
 		h.upload(w, r)
+	case "/api/upload-status":
+		h.uploadStatus(w, r)
 	case "/api/peers":
 		h.peers(w)
 	default:
@@ -115,12 +125,12 @@ func (h *HTTPServer) info(w http.ResponseWriter) {
 		ID:       h.st.ID.ID,
 		Name:     h.st.ID.Name,
 		Port:     h.port,
-		Platform: "windows",
+		Platform: runtime.GOOS,
 		IPs:      ips,
 		Version:  appVersion,
 		Rev:      1,
 		Uptime:   int64(time.Since(bootAt).Seconds()),
-		Model:    "Windows",
+		Model:    platformModel(),
 		MeshIP:   h.st.ID.MeshIP,
 	}, 200)
 }
@@ -182,15 +192,17 @@ func (h *HTTPServer) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
 	w.Header().Set("Content-Disposition",
 		"attachment; filename*=UTF-8''"+url.PathEscape(safe))
 	f, err := os.Open(path)
 	if err != nil {
+		h.writeJSON(w, map[string]any{"ok": false, "error": err.Error()}, 500)
 		return
 	}
 	defer f.Close()
-	_, _ = io.Copy(w, f)
+	// ServeContent 内建处理 Range / If-Modified-Since / 206 / 416，
+	// 比手写 Range 解析可靠（与 Android 端行为对齐，支持断点下载）。
+	http.ServeContent(w, r, safe, fi.ModTime(), f)
 }
 
 func (h *HTTPServer) upload(w http.ResponseWriter, r *http.Request) {
@@ -203,36 +215,123 @@ func (h *HTTPServer) upload(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, map[string]any{"ok": false, "error": "missing name"}, 400)
 		return
 	}
-	target := h.st.uniquePath(name)
-	tmp := target + ".part"
-	f, err := os.Create(tmp)
+	safe := sanitizeName(name)
+	dir := h.st.Shared
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		h.writeJSON(w, map[string]any{"ok": false, "error": err.Error()}, 500)
+		return
+	}
+	// 续传：.part 用确定性文件名，offset 由对端告知。
+	tmp := filepath.Join(dir, safe+".part")
+	offset := 0
+	if v := r.URL.Query().Get("offset"); v != "" {
+		offset, _ = strconv.Atoi(v)
+	}
+	var partSize int64
+	if st, err := os.Stat(tmp); err == nil {
+		partSize = st.Size()
+	}
+	if offset > 0 {
+		if int64(offset) > partSize {
+			h.writeJSON(w, map[string]any{
+				"ok": false, "error": "offset beyond part size", "size": partSize,
+			}, 409)
+			return
+		}
+		if partSize > int64(offset) {
+			if err := os.Truncate(tmp, int64(offset)); err != nil {
+				h.writeJSON(w, map[string]any{"ok": false, "error": err.Error()}, 500)
+				return
+			}
+		}
+	}
+	flags := os.O_CREATE | os.O_WRONLY
+	if offset > 0 {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(tmp, flags, 0o644)
 	if err != nil {
 		h.writeJSON(w, map[string]any{"ok": false, "error": err.Error()}, 500)
 		return
 	}
-	n, copyErr := io.Copy(f, r.Body)
-	closeErr := f.Close()
-	if copyErr != nil || closeErr != nil {
-		_ = os.Remove(tmp)
-		msg := "write failed"
-		if copyErr != nil {
-			msg = copyErr.Error()
-		} else if closeErr != nil {
-			msg = closeErr.Error()
+	written := int64(offset)
+	buf := make([]byte, 256*1024)
+	for {
+		n, readErr := r.Body.Read(buf)
+		if n > 0 {
+			if _, wErr := f.Write(buf[:n]); wErr != nil {
+				_ = f.Close()
+				h.writeJSON(w, map[string]any{"ok": false, "error": wErr.Error(), "size": written}, 500)
+				return
+			}
+			written += int64(n)
 		}
-		h.writeJSON(w, map[string]any{"ok": false, "error": msg}, 500)
+		if readErr != nil {
+			if readErr != io.EOF {
+				_ = f.Close()
+				h.writeJSON(w, map[string]any{"ok": false, "error": readErr.Error(), "size": written}, 500)
+				return
+			}
+			break
+		}
+	}
+	if err := f.Close(); err != nil {
+		h.writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "size": written}, 500)
 		return
 	}
+	// 落盘才处理重名，避免续传期间目标名漂移。
+	// 分片续传：客户端用 x-qtlink-total 告知总字节数，未收满则保留 .part。
+	totalHint := int64(-1)
+	if v := r.Header.Get("x-qtlink-total"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			totalHint = n
+		}
+	}
+	if totalHint > 0 && written < totalHint {
+		h.writeJSON(w, map[string]any{
+			"ok": true, "partial": true, "size": written,
+			"total": totalHint, "name": safe,
+		}, 200)
+		return
+	}
+	target := h.st.uniquePath(safe)
 	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
 		h.writeJSON(w, map[string]any{"ok": false, "error": err.Error()}, 500)
 		return
 	}
-	h.logf("收到文件 %s（%d 字节）", filepath.Base(target), n)
+	h.logf("收到文件 %s（%d 字节）", filepath.Base(target), written)
 	h.writeJSON(w, map[string]any{
-		"ok":   true,
-		"name": filepath.Base(target),
-		"size": n,
+		"ok":      true,
+		"partial": false,
+		"name":    filepath.Base(target),
+		"size":    written,
+	}, 200)
+}
+
+// uploadStatus 回答「这个文件已经收到多少字节」，供对端决定续传起点。
+func (h *HTTPServer) uploadStatus(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		h.writeJSON(w, map[string]any{"ok": false, "error": "missing name"}, 400)
+		return
+	}
+	safe := sanitizeName(name)
+	part := filepath.Join(h.st.Shared, safe+".part")
+	var partSize int64
+	partExists := false
+	if st, err := os.Stat(part); err == nil {
+		partExists = true
+		partSize = st.Size()
+	}
+	_, finErr := os.Stat(filepath.Join(h.st.Shared, safe))
+	h.writeJSON(w, map[string]any{
+		"ok":        true,
+		"exists":    partExists,
+		"size":      partSize,
+		"finalized": finErr == nil,
+		"target":    safe,
 	}, 200)
 }
 

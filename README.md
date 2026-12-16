@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.3.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.4.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -22,12 +22,13 @@
 - **开得看** — 手机浏览器打开 `http://对方IP:8089`，就能浏览、下载、上传对方共享目录里的文件
 - **常驻可控** — 通知栏实时显示在线台数与端口，控制中心磁贴一键启停，可开关「隐藏多任务」
 - **断了能自愈** — 断 WiFi、换网段、开热点后自动重建组网，不需要杀进程重开
+- **断了能接着传** — 大文件传到一半断网/关窗口，重来一次会从断点续传，不用从头再来
 
 没有中转服务器，没有云端账号，没有埋点。数据只在两个局域网节点之间流动。
 
 ## 跨平台：手机 ↔ Windows
 
-`windows_app/` 是 Windows 桌面端（Go 1.22 单文件 exe，约 5.6MB，零依赖），与手机端协议 100% 相同：
+`windows_app/` 是 Windows 桌面端（Go 1.22 单文件 exe，约 5.9MB，零依赖），与手机端协议 100% 相同：
 
 | 项目 | 值 |
 |---|---|
@@ -37,6 +38,63 @@
 | 文件接口 | `/api/files`、`/api/download`、`/api/upload`、`/api/peers` |
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
+
+## v1.4.0：断点续传 + 图形控制台 + 批量传输
+
+### 断点续传（大文件不再怕断）
+
+传一个 2GB 的电影，走到 80% 网断了，以前只能从头再来。现在两端都记住「已经收到多少字节」：
+
+```mermaid
+sequenceDiagram
+    participant S as 发送端
+    participant R as 接收端
+    S->>R: GET /api/upload-status?name=movie.mp4
+    R-->>S: {size: 1677721600, finalized: false}
+    S->>R: POST /api/upload?offset=1677721600<br/>x-qtlink-total: 2000000000
+    R-->>S: {partial: false, size: 2000000000}
+```
+
+- 收满才落盘，没收到总长就**保留 `.part`** 等下次接着收；
+- `.part` 用确定性文件名，重名序号推迟到最后 rename 才算，避免两次请求之间序号漂移；
+- 发送端每轮失败后按 1s / 2s / 4s 退避重试，每轮重新问一次真实偏移；
+- 对端已经有完整同名文件时直接跳过，不做无用功；
+- 下载侧同样支持 `Range: bytes=<起>-`，返回 206 + `Content-Range`，越界 416。
+
+**完全向后兼容**：不带 `x-qtlink-total` 头的旧客户端行为与 v1.3.0 一模一样。
+
+### Windows 图形控制台（浏览器拖拽传文件）
+
+桌面版内置一个单页控制台，用 `go:embed` 打进 exe，不产生任何额外文件。运行后浏览器打开
+`http://127.0.0.1:8089/`，或直接在命令行敲 `console` 自动弹浏览器：
+
+| 卡片 | 内容 |
+|---|---|
+| 本机身份 | 设备名、所有网卡 IP、端口、组网 IP |
+| 附近设备 | 在线状态灯、名称、IP:端口、机型、组网 IP、延迟，5 秒自动刷新 |
+| 传文件 | 拖拽区 + 进度条 + 串行队列，每个文件都带续传与 3 次退避重试 |
+| 共享目录 | 文件表格，一键下载 / 在资源管理器打开 |
+| 实时日志 | 彩色分级，最多保留 400 行 |
+
+### 批量传输与设备寻址
+
+```bash
+push 1 D:\照片\*.jpg D:\报告.pdf     # 一次推多个，自动展开通配符
+push 我的手机 photo.jpg              # 也可以直接写设备名
+pull 2 资料.zip
+files 我的手机                        # 看对端有什么
+```
+
+- 日志带 `[i/total]` 前缀，末尾汇总「成功 N，失败 M，总耗时」；
+- **修复了一个会发错文件的隐患**：原来设备列表直接遍历 Go map，顺序每次随机，
+  于是 `list` 显示的「1 号」和 `push 1` 实际命中的设备可能不是同一台。
+  现已改为确定性排序（在线优先 → 名字 → ID），并支持按设备名寻址，名字有歧义时列候选不瞎猜。
+
+### 其它
+
+- Windows 端新增 `QTLINK_HOME` 环境变量：配置与共享目录可放到 U 盘，做成便携版；
+- 设备身份里的平台字段按运行时如实回报（Windows / macOS / Linux），不再写死；
+- `.part` 半截文件不会出现在任何一端的文件列表里。
 
 ## 四种发现方式（互为兜底）
 
@@ -173,11 +231,13 @@
 | `GET /api/info` | `{id,name,port,platform,ips,version,rev,uptime}` |
 | `GET /api/files` | `{files:[{name,size,modified}]}` |
 | `GET /api/download?name=` | 二进制流，中文名走 RFC5987 `filename*=UTF-8''` |
-| `POST /api/upload?name=` | 收原始字节流（非 multipart） |
+| `POST /api/upload?name=` | 收原始字节流（非 multipart）；v1.4.0 起支持 `offset` + `x-qtlink-total` 断点续传 |
 | `POST /api/push?name=` | 同上，供对端 App 直推 |
+| `GET /api/upload-status?name=` | v1.4.0 新增：`{ok,exists,size,finalized,target}` — 查已收字节数 |
 | `GET /api/peers` | 对端列表 |
 
 - 请求头统一带 `x-qtlink-rev: 1`
+- 下载支持 `Range: bytes=<起>-`（v1.4.0），合法返 206 + `Content-Range`，越界 416
 - 默认 HTTP 端口 8089，被占用自动 +1..+20 退避；默认发现端口 47777
 - 所有异常转 JSON，不抛裸 500
 
@@ -249,7 +309,7 @@ tools/gen_icon.py        品牌图标生成（PIL）
 ## 已知限制
 
 - WiFi Direct 在部分 ROM 需用户手动二次授权，且不同厂商行为差异较大
-- 大文件（>2GB）不支持分片续传，中断需重传
+- 大文件（>2GB）支持断点续传（v1.4.0 起），但单次 HTTP 请求仍受内存与网络超时限制，超大文件建议用 CLI `push`（自动分段重试）而非浏览器拖拽
 - 无后台常驻前台服务：App 被系统杀死后组网中断，重开自动重建
 - 仅构建 arm64 单架构
 - 主动连方把自身网络（移动数据）共享给被连方上网属系统级热点/NAT 能力，普通应用无权实现，

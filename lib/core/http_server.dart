@@ -77,11 +77,15 @@ class QtHttpServer {
       req.response.headers.set('Access-Control-Allow-Origin', '*');
       req.response.headers.set(
         'Access-Control-Allow-Headers',
-        'content-type,x-qtlink-rev',
+        'content-type,x-qtlink-rev,x-qtlink-pin,x-qtlink-total,range,content-range',
       );
       req.response.headers.set(
         'Access-Control-Allow-Methods',
         'GET,POST,OPTIONS',
+      );
+      req.response.headers.set(
+        'Access-Control-Expose-Headers',
+        'content-range,content-length,x-qtlink-rev',
       );
 
       if (req.method == 'OPTIONS') {
@@ -106,6 +110,8 @@ class QtHttpServer {
         case '/api/upload':
         case '/api/push':
           return await _upload(req);
+        case '/api/upload-status':
+          return await _uploadStatus(req);
         case '/api/peers':
           return await _peers(req);
         default:
@@ -212,14 +218,55 @@ class QtHttpServer {
       return await _json(req, {'ok': false, 'error': 'file not found'}, 404);
     }
     final stat = await f.stat();
-    req.response.statusCode = HttpStatus.ok;
-    req.response.headers.contentType = ContentType.binary;
-    req.response.headers.contentLength = stat.size;
+    final total = stat.size;
+    final baseName = _baseName(f.path);
     req.response.headers.set(
       'Content-Disposition',
-      'attachment; filename*=UTF-8\'\'${Uri.encodeComponent(_baseName(f.path))}',
+      'attachment; filename*=UTF-8\'\'${Uri.encodeComponent(baseName)}',
     );
-    await req.response.addStream(f.openRead());
+    req.response.headers.set('Accept-Ranges', 'bytes');
+
+    // Range 断点下载：对端可用 `Range: bytes=<起>-` 拿剩余部分。
+    // 只支持单段、开放结尾的范围，够断点续传用且实现简单不易出错。
+    final rangeRaw = req.headers.value(HttpHeaders.rangeHeader);
+    var start = 0;
+    var end = total - 1;
+    var partial = false;
+    if (rangeRaw != null && rangeRaw.startsWith('bytes=') && total > 0) {
+      final spec = rangeRaw.substring(6).split(',').first.trim();
+      final dash = spec.indexOf('-');
+      if (dash >= 0) {
+        final s = int.tryParse(spec.substring(0, dash));
+        final eRaw = spec.substring(dash + 1).trim();
+        final e = eRaw.isEmpty ? null : int.tryParse(eRaw);
+        if (s != null && s >= 0 && s < total) {
+          start = s;
+          end = (e == null || e >= total) ? total - 1 : e;
+          if (end >= start) partial = true;
+        }
+      }
+      if (partial == false && start == 0 && total >= 0) {
+        // 范围不合法（如起点越界）：按协议返回 416 并给出实际长度。
+        req.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        req.response.headers.set('Content-Range', 'bytes */$total');
+        await req.response.close();
+        return;
+      }
+    }
+
+    final length = end - start + 1;
+    req.response.statusCode =
+        partial ? HttpStatus.partialContent : HttpStatus.ok;
+    req.response.headers.contentType = ContentType.binary;
+    req.response.headers.contentLength = length;
+    if (partial) {
+      req.response.headers.set('Content-Range', 'bytes $start-$end/$total');
+    }
+    if (length <= 0) {
+      await req.response.close();
+      return;
+    }
+    await req.response.addStream(f.openRead(start, end + 1));
     await req.response.close();
   }
 
@@ -232,20 +279,48 @@ class QtHttpServer {
     if (!await dir.exists()) await dir.create(recursive: true);
 
     final safe = LocalStore.sanitizeName(rawName);
-    // 先写临时文件，成功后原子改名，避免半截文件污染列表。
-    var target = File('${dir.path}/$safe');
-    if (await target.exists()) {
-      final dot = safe.lastIndexOf('.');
-      final stem = dot > 0 ? safe.substring(0, dot) : safe;
-      final ext = dot > 0 ? safe.substring(dot) : '';
-      for (var i = 1; i < 1000; i++) {
-        target = File('${dir.path}/$stem ($i)$ext');
-        if (!await target.exists()) break;
+
+    // 续传：offset>0 时追加到同名 .part，续传文件必须用「确定性文件名」，
+    // 否则重名序号会在两次请求之间漂移。
+    final offsetRaw = int.tryParse(req.uri.queryParameters['offset'] ?? '') ?? 0;
+    final partPath = '${dir.path}/$safe.part';
+    final tmp = File(partPath);
+
+    var written = offsetRaw;
+    IOSink sink;
+    try {
+      if (offsetRaw > 0) {
+        // 越权防护：续传起点不得超过现有 .part 大小，防止伪造 offset 撑出黑洞文件。
+        final partLen = (await tmp.exists()) ? (await tmp.stat()).size : 0;
+        if (offsetRaw > partLen) {
+          return _json(req, {
+            'ok': false,
+            'error': 'offset beyond part size',
+            'size': partLen,
+          }, 409);
+        }
+        // 若 .part 比 offset 长（对端回退），先截到 offset 再开写，保证字节一致。
+        if (partLen > offsetRaw) {
+          final raf = await tmp.open(mode: FileMode.writeOnlyAppend);
+          await raf.truncate(offsetRaw);
+          await raf.close();
+        }
+        written = offsetRaw;
+        sink = tmp.openWrite(mode: FileMode.append);
+      } else {
+        written = 0;
+        sink = tmp.openWrite();
       }
+    } catch (e) {
+      return _json(req, {'ok': false, 'error': '$e'}, 500);
     }
-    final tmp = File('${target.path}.part');
-    final sink = tmp.openWrite();
-    var written = 0;
+
+    // 分片续传统一约定：客户端通过 x-qtlink-total 告知文件总字节数，
+    // 未收满时保留 .part 并返回 partial:true；收满才原子改名落盘。
+    // 不带该头 = 老客户端整包直传，行为完全不变（向后兼容）。
+    final totalRaw =
+        int.tryParse(req.headers.value('x-qtlink-total') ?? '') ?? -1;
+
     try {
       await for (final chunk in req) {
         sink.add(chunk);
@@ -253,10 +328,34 @@ class QtHttpServer {
       }
       await sink.flush();
       await sink.close();
+
+      // 还没收满：保留 .part，等对端继续续传。
+      if (totalRaw > 0 && written < totalRaw) {
+        return await _json(req, {
+          'ok': true,
+          'partial': true,
+          'size': written,
+          'total': totalRaw,
+          'name': safe,
+        });
+      }
+
+      // 落盘改名时才处理重名：先找未被占用的最终名。
+      var target = File('${dir.path}/$safe');
+      if (await target.exists()) {
+        final dot = safe.lastIndexOf('.');
+        final stem = dot > 0 ? safe.substring(0, dot) : safe;
+        final ext = dot > 0 ? safe.substring(dot) : '';
+        for (var i = 1; i < 1000; i++) {
+          target = File('${dir.path}/$stem ($i)$ext');
+          if (!await target.exists()) break;
+        }
+      }
       await tmp.rename(target.path);
       onIncomingFile?.call(_baseName(target.path), written);
       return await _json(req, {
         'ok': true,
+        'partial': false,
         'name': _baseName(target.path),
         'size': written,
       });
@@ -264,11 +363,37 @@ class QtHttpServer {
       try {
         await sink.close();
       } catch (_) {}
-      try {
-        if (await tmp.exists()) await tmp.delete();
-      } catch (_) {}
-      return _json(req, {'ok': false, 'error': '$e'}, 500);
+      // 关键：无论 offset 是否为 0，失败都保留 .part —— 这正是断点续传的基础。
+      // 残留清理交给「超过 24 小时的 .part 自动清除」策略，不在失败路径删。
+      return _json(req, {'ok': false, 'error': '$e', 'size': written}, 500);
     }
+  }
+
+  /// 续传状态查询：对端先问「这个文件传到多少字节了」，再决定从哪开始续传。
+  ///
+  /// 返回：
+  /// - `exists`：`.part` 临时文件是否存在（存在即可续传）
+  /// - `size`：已接收字节数（0 表示从头）
+  /// - `finalized`：目标文件是否已完整存在（已传完，无需重传）
+  /// - `target`：最终落盘文件名（可能因重名被加了序号）
+  Future<void> _uploadStatus(HttpRequest req) async {
+    final rawName = req.uri.queryParameters['name'] ?? '';
+    if (rawName.trim().isEmpty) {
+      return _json(req, {'ok': false, 'error': 'missing name'}, 400);
+    }
+    final dir = filePathOf('__x__').parent;
+    final safe = LocalStore.sanitizeName(rawName);
+    final finalFile = File('${dir.path}/$safe');
+    final partFile = File('${dir.path}/$safe.part');
+    final partExists = await partFile.exists();
+    final partSize = partExists ? (await partFile.stat()).size : 0;
+    return _json(req, {
+      'ok': true,
+      'exists': partExists,
+      'size': partSize,
+      'finalized': await finalFile.exists(),
+      'target': safe,
+    });
   }
 
   static String _baseName(String path) {

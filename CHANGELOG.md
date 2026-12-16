@@ -1,6 +1,34 @@
 # 更新记录
 本文件记录每个对外版本的功能变化。版本号遵循 `主.次.修` 语义化版本。
 ---
+## v1.4.0 — 2026-12-16
+这一版的主题是「传得稳、看得见」：大文件不再怕断，Windows 端有了图形控制台，设备寻址不再靠运气。
+### 新增：断点续传（Android + Windows 双端同构）
+- 新增 `GET /api/upload-status?name=`：返回 `{exists, size, finalized, target}`——`.part` 是否在、已收多少字节、最终文件是否已完整存在，对端据此决定从哪开始续传。
+- `POST /api/upload` 支持 `offset` 查询参数 + `x-qtlink-total` 请求头：未收满时返回 `{partial:true, size, total}` 并**保留 `.part`**，收满才原子落盘。
+- `.part` 采用**确定性文件名**（`<安全名>.part`），重名序号推迟到最终 rename 时计算——否则两次请求之间序号漂移会让续传找不到已收数据。
+- 越权防护：`offset` 超过已收字节时返回 409 拒绝，防止伪造偏移撑大文件。
+- 下载侧支持 `Range: bytes=<起>-`：合法返回 206 + `Content-Range`，越界返回 416 + `bytes */total`。Windows 端直接用标准库 `http.ServeContent` 内建实现。
+- **向后兼容**：不带 `x-qtlink-total` 头的旧客户端行为与 v1.3.0 完全一致。
+### 新增：Windows 图形控制台（浏览器拖拽传文件）
+- 桌面版内置单页控制台，`go:embed` 打进 exe，零额外文件；运行后浏览器打开 `http://127.0.0.1:<端口>/` 即可使用。
+- 五个卡片：本机身份 / 附近设备 / 传文件（拖拽区 + 进度条）/ 共享目录 / 实时日志。
+- 上传走 XHR 进度 + 串行队列（一次一个，不把小水管挤死），**队列里每个文件都带断点续传与 3 次退避重试**。
+- 控制台里新增 `console` / `ui` 命令，自动用系统浏览器打开（Windows 用 `rundll32 url.dll,FileProtocolHandler`）。
+### 新增：批量传输与设备寻址加固
+- `push <键> <文件或通配符> [更多文件…]`：支持一次推多个文件，Windows 下自动展开通配符、按绝对路径去重，日志带 `[i/total]` 前缀与末尾「成功 N，失败 M，总耗时」汇总。
+- 新增传输引擎 `transfer.go`：每轮失败后按 1s/2s/4s 退避重试，每轮重新查询对端真实偏移续传，对端已完整存在则直接跳过。
+- **修复发错文件的严重隐患**：`peers.snapshot()` 原来直接遍历 Go map，顺序每次随机，`list` 显示的序号与 `push 1` 实际命中的设备会错位。现改为确定性排序（在线优先 → 名字 → ID）。
+- `push` / `pull` / `files` 均支持**序号或设备名**寻址（如 `push 我的手机 photo.jpg`）；名字片段匹配到多台时列出候选，绝不瞎猜。
+- `files <设备>` 改为表格展示（名称 / 大小 / 修改时间），不再裸打原始 JSON。
+### 体验与健壮性
+- 控制台 CORS 补齐 `range`、`x-qtlink-total`、`x-qtlink-pin` 请求头与 `content-range` 暴露头——否则浏览器跨域预检会拦掉续传请求。
+- 设备身份里的 `platform` / `model` 不再写死 Windows，改为按运行时平台回报（Windows / macOS / Linux）。
+- `.part` 半截文件不再出现在文件列表里（Android `listSharedFiles` 与 Windows `listFiles` 均已过滤）。
+- Windows 端新增 `QTLINK_HOME` 环境变量支持便携模式（配置与共享目录可放到 U 盘/任意目录）。
+- 补齐 `go vet` / `gofmt` 全量通过，新增 3 条 Dart 单测（分片续传、偏移越权拦截、Range 206），总计 23 条全绿。
+---
+
 ## v1.3.0 — 2026-12-16
 这一版的主题是「从能用到好用，从手机走向全平台」：补上系统级集成能力、根治断网即瘫的老毛病，并新增 Windows 桌面客户端。
 

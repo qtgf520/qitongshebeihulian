@@ -242,6 +242,101 @@ void main() {
     expect(j['ok'], isFalse);
   });
 
+  test('分片上传：未收满保留 .part，续传后字节完全一致', () async {
+    final bytes = List<int>.generate(9000, (i) => i % 251);
+    final part1 = bytes.sublist(0, 4000);
+    final part2 = bytes.sublist(4000);
+    final base = 'http://127.0.0.1:${srvB.port}';
+
+    // 第一片：声明总数 9000，只发 4000 字节
+    final client = HttpClient();
+    try {
+      final req = await client.postUrl(
+        Uri.parse('$base/api/upload?name=split.bin&offset=0'),
+      );
+      req.headers.set('x-qtlink-total', '9000');
+      req.add(part1);
+      final resp = await req.close();
+      final j =
+          jsonDecode(await resp.transform(utf8.decoder).join()) as Map<String, dynamic>;
+      expect(j['ok'], isTrue);
+      expect(j['partial'], isTrue);
+      expect(j['size'], 4000);
+    } finally {
+      client.close(force: true);
+    }
+
+    // .part 应存在且大小 4000，最终文件还不该出现
+    final partFile = File('${tmpB.path}/shared/split.bin.part');
+    expect(await partFile.exists(), isTrue);
+    expect((await partFile.stat()).size, 4000);
+    expect(await File('${tmpB.path}/shared/split.bin').exists(), isFalse);
+
+    // 查询续传起点
+    final st = await getJson('$base/api/upload-status?name=split.bin');
+    expect(st['exists'], isTrue);
+    expect(st['size'], 4000);
+    expect(st['finalized'], isFalse);
+
+    // 第二片：从 4000 续传剩余
+    final client2 = HttpClient();
+    try {
+      final req = await client2.postUrl(
+        Uri.parse('$base/api/upload?name=split.bin&offset=4000'),
+      );
+      req.headers.set('x-qtlink-total', '9000');
+      req.add(part2);
+      final resp = await req.close();
+      final j =
+          jsonDecode(await resp.transform(utf8.decoder).join()) as Map<String, dynamic>;
+      expect(j['ok'], isTrue);
+      expect(j['partial'], isFalse);
+      expect(j['size'], 9000);
+    } finally {
+      client2.close(force: true);
+    }
+
+    // 最终文件字节必须与原始完全一致，.part 已消失
+    final out = File('${tmpB.path}/shared/split.bin');
+    expect(await out.exists(), isTrue);
+    expect(await out.readAsBytes(), bytes);
+    expect(await partFile.exists(), isFalse);
+  });
+
+  test('offset 超过已收字节时被拒绝（防伪造撑大文件）', () async {
+    final client = HttpClient();
+    try {
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${srvB.port}/api/upload?name=x.bin&offset=999'),
+      );
+      req.add([1, 2, 3]);
+      final resp = await req.close();
+      expect(resp.statusCode, 409);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('下载支持 Range 断点，返回 206 与正确字节数', () async {
+    final bytes = List<int>.generate(5000, (i) => i % 256);
+    await File('${tmpA.path}/shared/range.bin').writeAsBytes(bytes);
+    final client = HttpClient();
+    try {
+      final req = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/api/download?name=range.bin'),
+      );
+      req.headers.set('range', 'bytes=1000-2999');
+      final resp = await req.close();
+      expect(resp.statusCode, 206);
+      expect(resp.headers.value('content-range'), 'bytes 1000-2999/5000');
+      final got = await resp.expand((c) => c).toList();
+      expect(got.length, 2000);
+      expect(got, bytes.sublist(1000, 3000));
+    } finally {
+      client.close(force: true);
+    }
+  });
+
   test('端口被占用时 start 返回 false（可降级）', () async {
     final clash = QtHttpServer(
       identityOf: () => LocalIdentity(id: 'x', name: 'x'),

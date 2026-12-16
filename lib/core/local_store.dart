@@ -148,18 +148,19 @@ class LocalStore {
   }
 
   /// 列出共享目录里的文件（按修改时间倒序）。
+  ///
+  /// 过滤规则：跳过 `.part` 续传临时文件与 `.` 开头的隐藏文件，
+  /// 否则对端会看到半截垃圾文件。
   Future<List<SharedFile>> listSharedFiles() async {
     final out = <SharedFile>[];
     if (!await sharedDir.exists()) return out;
     await for (final entity in sharedDir.list(followLinks: false)) {
       if (entity is! File) continue;
+      final name = entity.uri.pathSegments.last;
+      if (name.endsWith('.part') || name.startsWith('.')) continue;
       try {
         final stat = await entity.stat();
-        out.add(SharedFile(
-          name: entity.uri.pathSegments.last,
-          size: stat.size,
-          modified: stat.modified,
-        ));
+        out.add(SharedFile(name: name, size: stat.size, modified: stat.modified));
       } catch (_) {}
     }
     out.sort((a, b) => b.modified.compareTo(a.modified));

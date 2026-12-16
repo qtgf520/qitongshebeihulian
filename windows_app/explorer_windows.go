@@ -8,3 +8,8 @@ import "os/exec"
 func openExplorer(path string) {
 	_ = exec.Command("explorer", path).Start()
 }
+
+// openURL 用系统默认浏览器打开链接（Windows 专属）。
+func openURL(url string) {
+	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+}

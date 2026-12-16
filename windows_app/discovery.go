@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"runtime"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -112,6 +114,11 @@ func (t *PeerTable) sweep(timeout time.Duration) {
 	}
 }
 
+// snapshot 返回设备快照，顺序稳定（在线优先 → 名字 → ID）。
+//
+// 关键：items 是 map，Go 的 map 遍历顺序每次随机。若这里不排序，
+// cmdList 显示的序号与 pickPeer 取到的设备就会错位，用户会把文件
+// 发给错误的设备。必须是确定性顺序。
 func (t *PeerTable) snapshot() []Peer {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -119,6 +126,15 @@ func (t *PeerTable) snapshot() []Peer {
 	for _, p := range t.items {
 		out = append(out, *p)
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Online != out[j].Online {
+			return out[i].Online
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
@@ -233,8 +249,8 @@ func (d *Disco) packet(probe bool) []byte {
 		Name:     d.st.ID.Name,
 		Port:     d.st.ID.HTTP,
 		IPs:      ips,
-		Platform: "windows",
-		Model:    "Windows",
+		Platform: runtime.GOOS,
+		Model:    platformModel(),
 		MeshIP:   d.st.ID.MeshIP,
 		Probe:    probe,
 	})

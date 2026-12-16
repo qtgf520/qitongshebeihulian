@@ -2,10 +2,10 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,11 +16,11 @@ import (
 )
 
 var (
-	store  *Store
-	peers  *PeerTable
-	disco  *Disco
-	web    *HTTPServer
-	logMu  = make(chan logLine, 256)
+	store   *Store
+	peers   *PeerTable
+	disco   *Disco
+	web     *HTTPServer
+	logMu   = make(chan logLine, 256)
 	console = bufio.NewReader(os.Stdin)
 )
 
@@ -49,7 +49,7 @@ func drainLogs() {
 func main() {
 	fmt.Println()
 	fmt.Println("  ╔══════════════════════════════════════════════╗")
-	fmt.Println("  ║     綦桐设备端到端组网 · Windows 版          ║")
+	fmt.Println("  ║     綦桐设备端到端组网 · 桌面版 1.4.0        ║")
 	fmt.Println("  ║     与手机 App 同一协议，自动互相发现        ║")
 	fmt.Println("  ╚══════════════════════════════════════════════╝")
 	fmt.Println()
@@ -80,6 +80,7 @@ func main() {
 	store.ID.HTTP = port
 	store.save()
 	logf("HTTP 服务已启动：0.0.0.0:%d", port)
+	logf("★ 图形控制台：浏览器打开 http://127.0.0.1:%d/ （拖拽传文件、看设备）", port)
 
 	d := newDisco(store, peers, logf)
 	if err := d.start(); err != nil {
@@ -166,6 +167,7 @@ func printHelp() {
 	fmt.Println("   files [n]       查看设备（或本机）共享的文件")
 	fmt.Println("   rename <名字>   修改本机设备名")
 	fmt.Println("   open            在资源管理器打开共享目录")
+	fmt.Println("   console, ui     用浏览器打开图形控制台（推荐，可拖拽传文件）")
 	fmt.Println("   ip              查看本机所有网卡地址")
 	fmt.Println("   rescan          重建 UDP/HTTP 服务（换网后卡住时用）")
 	fmt.Println("   help, ?         显示本帮助")
@@ -212,24 +214,24 @@ func repl() {
 			cmdAdd(fields[1])
 		case "push":
 			if len(fields) < 3 {
-				fmt.Println("  用法：push 1 D:\\照片.jpg")
+				fmt.Println("  用法：push <序号|设备名> <文件或通配符> [更多文件…]")
+				fmt.Println("  例：push 1 D:\\照片.jpg")
+				fmt.Println("      push 我的手机 D:\\照片\\*.jpg D:\\报告.pdf")
 				continue
 			}
-			idx, _ := strconv.Atoi(fields[1])
-			cmdPush(idx, strings.Join(fields[2:], " "))
+			cmdPush(fields[1], fields[2:])
 		case "pull":
 			if len(fields) < 3 {
-				fmt.Println("  用法：pull 1 文件名.zip")
+				fmt.Println("  用法：pull <序号|设备名> 文件名.zip")
 				continue
 			}
-			idx, _ := strconv.Atoi(fields[1])
-			cmdPull(idx, strings.Join(fields[2:], " "))
+			cmdPull(fields[1], strings.Join(fields[2:], " "))
 		case "files":
-			idx := 0
+			key := ""
 			if len(fields) >= 2 {
-				idx, _ = strconv.Atoi(fields[1])
+				key = fields[1]
 			}
-			cmdFiles(idx)
+			cmdFiles(key)
 		case "rename":
 			if len(fields) < 2 {
 				fmt.Println("  用法：rename 我的电脑")
@@ -244,6 +246,11 @@ func repl() {
 		case "open":
 			fmt.Printf("  共享目录：%s\n", store.Shared)
 			openExplorer(store.Shared)
+		case "console", "ui":
+			u := fmt.Sprintf("http://127.0.0.1:%d/", store.ID.HTTP)
+			fmt.Println("  控制台地址：", u)
+			openURL(u)
+			fmt.Println("  若浏览器没自动打开，手动复制上面地址即可。")
 		case "ip":
 			for _, a := range localAddrs() {
 				fmt.Printf("   %-22s %s/%d\n", a.Iface, a.Address, a.Prefix)
@@ -335,8 +342,46 @@ func pickPeer(idx int) (Peer, bool) {
 	return Peer{}, false
 }
 
-func cmdPush(idx int, path string) {
-	p, ok := pickPeer(idx)
+// pickByKey 支持「序号」或「设备名/名字片段」两种寻址方式。
+//
+// 序号会随设备上下线漂移，容易发错人；设备名更稳。名字前缀或全名
+// 唯一匹配即命中，多个匹配时列出候选让用户自己选，绝不瞎猜。
+func pickByKey(key string) (Peer, bool) {
+	if n, err := strconv.Atoi(key); err == nil {
+		return pickPeer(n)
+	}
+	list := peers.snapshot()
+	key = strings.TrimSpace(key)
+	if key == "" {
+		fmt.Println("  请给出序号或设备名，先执行 list 查看。")
+		return Peer{}, false
+	}
+	var hits []Peer
+	for _, p := range list {
+		if p.Name == key {
+			return p, true // 全名精确命中，直接返回
+		}
+		if strings.Contains(p.Name, key) || strings.Contains(p.ID, key) ||
+			strings.Contains(p.MeshIP, key) || strings.Contains(p.IP, key) {
+			hits = append(hits, p)
+		}
+	}
+	if len(hits) == 1 {
+		return hits[0], true
+	}
+	if len(hits) == 0 {
+		fmt.Printf("  没找到匹配「%s」的设备，先执行 list 查看。\n", key)
+		return Peer{}, false
+	}
+	fmt.Printf("  「%s」匹配到 %d 台设备，请用序号指定：\n", key, len(hits))
+	for i, p := range hits {
+		fmt.Printf("    %d) %s  %s:%d\n", i+1, p.Name, p.IP, p.Port)
+	}
+	return Peer{}, false
+}
+
+func cmdPush(key string, args []string) {
+	p, ok := pickByKey(key)
 	if !ok {
 		return
 	}
@@ -344,41 +389,38 @@ func cmdPush(idx int, path string) {
 		fmt.Println("  该设备没有可用地址。")
 		return
 	}
-	fi, err := os.Stat(path)
-	if err != nil || fi.IsDir() {
-		fmt.Println("  文件不存在或是一个目录：", path)
+	files := expandPaths(args)
+	if len(files) == 0 {
+		fmt.Println("  没有匹配到要发送的文件。支持通配符，例如：push 1 D:\\照片\\*.jpg")
 		return
 	}
-	fmt.Printf("  正在发送 %s（%s）→ %s …\n", filepath.Base(path), sizeLabel(fi.Size()), p.Name)
-	start := time.Now()
-	f, err := os.Open(path)
-	if err != nil {
-		fmt.Println("  打开失败：", err)
-		return
+	total := len(files)
+	success, failed := 0, 0
+	startAll := time.Now()
+	for i, path := range files {
+		fi, err := os.Stat(path)
+		if err != nil || fi.IsDir() {
+			fmt.Printf("  [%d/%d] 跳过（不存在或为目录）：%s\n", i+1, total, path)
+			failed++
+			continue
+		}
+		fmt.Printf("  [%d/%d] %s（%s）→ %s\n",
+			i+1, total, filepath.Base(path), sizeLabel(fi.Size()), p.Name)
+		begin := time.Now()
+		if _, err := sendFile(p, path, false); err != nil {
+			fmt.Printf("    × 失败：%v\n", err)
+			failed++
+			continue
+		}
+		fmt.Printf("    √ 完成，耗时 %s\n", time.Since(begin).Round(time.Millisecond))
+		success++
 	}
-	defer f.Close()
-	target := fmt.Sprintf("http://%s:%d/api/upload?name=%s",
-		p.IP, p.Port, url.QueryEscape(filepath.Base(path)))
-	req, _ := http.NewRequest(http.MethodPost, target, f)
-	req.ContentLength = fi.Size()
-	req.Header.Set("Content-Type", "application/octet-stream")
-	cli := &http.Client{Timeout: 30 * time.Minute}
-	resp, err := cli.Do(req)
-	if err != nil {
-		fmt.Println("  发送失败：", err)
-		return
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		fmt.Printf("  对方返回 %d：%s\n", resp.StatusCode, string(body))
-		return
-	}
-	fmt.Printf("  发送成功，耗时 %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Printf("  批量发送结束：成功 %d，失败 %d，总耗时 %s\n",
+		success, failed, time.Since(startAll).Round(time.Millisecond))
 }
 
-func cmdPull(idx int, name string) {
-	p, ok := pickPeer(idx)
+func cmdPull(key string, name string) {
+	p, ok := pickByKey(key)
 	if !ok {
 		return
 	}
@@ -387,37 +429,50 @@ func cmdPull(idx int, name string) {
 		return
 	}
 	fmt.Printf("  正在从 %s 下载 %s …\n", p.Name, name)
-	target := fmt.Sprintf("http://%s:%d/api/download?name=%s",
-		p.IP, p.Port, url.QueryEscape(name))
-	cli := &http.Client{Timeout: 30 * time.Minute}
-	resp, err := cli.Get(target)
+	begin := time.Now()
+	out, n, err := fetchFile(p, name, true)
 	if err != nil {
-		fmt.Println("  下载失败：", err)
+		fmt.Println("  × 下载失败：", err)
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		fmt.Printf("  对方返回 %d：%s\n", resp.StatusCode, string(body))
-		return
-	}
-	out := filepath.Join(store.Shared, sanitizeName(name))
-	f, err := os.Create(out)
-	if err != nil {
-		fmt.Println("  本地写入失败：", err)
-		return
-	}
-	n, err := io.Copy(f, resp.Body)
-	f.Close()
-	if err != nil {
-		fmt.Println("  传输中断：", err)
-		return
-	}
-	fmt.Printf("  已保存到 %s（%s）\n", out, sizeLabel(n))
+	fmt.Printf("  √ 已保存到 %s（%s），耗时 %s\n",
+		out, sizeLabel(n), time.Since(begin).Round(time.Millisecond))
 }
 
-func cmdFiles(idx int) {
-	if idx == 0 {
+// expandPaths 展开命令参数里的通配符（Windows 下 cmd 不自动展开）。
+func expandPaths(args []string) []string {
+	var out []string
+	for _, a := range args {
+		if strings.ContainsAny(a, "*?") {
+			m, err := filepath.Glob(a)
+			if err != nil || len(m) == 0 {
+				continue
+			}
+			out = append(out, m...)
+			continue
+		}
+		out = append(out, a)
+	}
+	// 去重，避免同一文件被重复排队。
+	seen := make(map[string]bool, len(out))
+	uniq := out[:0]
+	for _, p := range out {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = p
+		}
+		if seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		uniq = append(uniq, p)
+	}
+	return uniq
+}
+
+func cmdFiles(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" || key == "0" {
 		list, err := store.listFiles()
 		if err != nil {
 			fmt.Println("  读取失败：", err)
@@ -429,7 +484,7 @@ func cmdFiles(idx int) {
 		}
 		return
 	}
-	p, ok := pickPeer(idx)
+	p, ok := pickByKey(key)
 	if !ok {
 		return
 	}
@@ -441,7 +496,27 @@ func cmdFiles(idx int) {
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	fmt.Printf("  %s 的共享文件：\n%s\n", p.Name, string(raw))
+	// 直接打原始 JSON 太糙，解析后按表格展示，与 cmdList 风格一致。
+	var box struct {
+		Files []struct {
+			Name     string `json:"name"`
+			Size     int64  `json:"size"`
+			Modified int64  `json:"modified"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &box); err != nil || box.Files == nil {
+		fmt.Printf("  %s 的共享文件：\n%s\n", p.Name, string(raw))
+		return
+	}
+	fmt.Printf("  %s 的共享文件（%d 个）：\n", p.Name, len(box.Files))
+	if len(box.Files) == 0 {
+		fmt.Println("   （空）")
+		return
+	}
+	for _, f := range box.Files {
+		when := time.UnixMilli(f.Modified).Format("01-02 15:04")
+		fmt.Printf("   %-46s %10s  %s\n", trunc(f.Name, 46), sizeLabel(f.Size), when)
+	}
 }
 
 func cmdRescan() {

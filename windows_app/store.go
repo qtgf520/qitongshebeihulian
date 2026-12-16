@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -35,7 +36,7 @@ type Store struct {
 	ID     Identity
 }
 
-const appVersion = "1.3.0"
+const appVersion = "1.4.0"
 
 // sanitizeName 与 Android 端 LocalStore.sanitizeName 保持同一套规则，
 // 保证两端对「非法文件名」的处理完全一致，不会出现一端能存另一端拒收。
@@ -103,6 +104,10 @@ func openStore() (*Store, error) {
 		}
 	}
 	root := filepath.Join(base, "qtlink")
+	// 便携模式：设置 QTLINK_HOME 即可把配置与共享目录放到指定位置（U 盘/绿色版）。
+	if env := strings.TrimSpace(os.Getenv("QTLINK_HOME")); env != "" {
+		root = env
+	}
 	shared := filepath.Join(root, "shared")
 	if err := os.MkdirAll(shared, 0o755); err != nil {
 		return nil, err
@@ -119,7 +124,7 @@ func (s *Store) load() {
 		HTTP:    8089,
 		Disc:    47777,
 		Name:    defaultName(),
-		Model:   "Windows",
+		Model:   platformModel(),
 		Version: appVersion,
 	}
 	raw, err := os.ReadFile(s.identPath())
@@ -153,6 +158,19 @@ func (s *Store) load() {
 	s.save()
 }
 
+// platformModel 返回平台标识，让对端设备列表能区分 Windows / macOS / Linux。
+func platformModel() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "Windows"
+	case "darwin":
+		return "macOS"
+	case "linux":
+		return "Linux"
+	default:
+		return runtime.GOOS
+	}
+}
 func defaultName() string {
 	h, err := os.Hostname()
 	if err != nil || h == "" {
@@ -201,6 +219,10 @@ func (s *Store) listFiles() ([]SharedFile, error) {
 	out := make([]SharedFile, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir() {
+			continue
+		}
+		// 跳过 .part 续传临时文件与隐藏文件，避免对端列表里出现半截垃圾。
+		if strings.HasSuffix(e.Name(), ".part") || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		info, err := e.Info()

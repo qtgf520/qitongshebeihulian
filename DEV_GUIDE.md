@@ -350,6 +350,69 @@ go build -o /tmp/qtlink-linux .
 → `push <id> 文件` 手机端共享目录应出现该文件 → `pull <id> 文件名` 内容应字节一致。
 2026-12-16 实测：Go 端自动发现真人手机 App（model=V2171A，meshIp=10.66.0.1），双向传输 31 字节 payload 字节完全一致。
 
+### 11.9 v1.4.0 传输可靠性 + Web 控制台（2026-12-16）
+
+**断点续传协议（两端必须逐字节同构，改一处必改另一处）**
+
+| 端 | 文件 | 关键实现 |
+|---|---|---|
+| Android | `lib/core/http_server.dart` | `_upload` 解析 `offset` + `x-qtlink-total`；`_uploadStatus` 返回已收字节；`_download` 解析 `Range` |
+| Windows | `windows_app/http.go` | 同上；下载改用 `http.ServeContent` 内建 Range/206/416 |
+| Windows | `windows_app/transfer.go` | `sendFile` 退避重试 + 每轮重查偏移；`fetchFile` Range 续传 |
+
+**三条不可破的规则**：
+
+1. **`.part` 必须用确定性文件名**（`<sanitizeName(原名)>.part`），重名序号推迟到最终 rename 时才计算。
+   否则两次请求之间 `(1)`、`(2)` 序号漂移，续传会找不到已收数据，直接从头重传。
+2. **未收满必须保留 `.part`**，返回 `{partial:true, size, total}`。首版实现「每段传完就 rename 成最终文件」，
+   导致续传根本不可能成立 —— 这是最容易写错的地方。
+3. **`offset > partLen` 必须拒绝**（409），否则恶意客户端可用巨大 offset 撑出稀疏文件占满磁盘。
+
+**向后兼容红线**：不带 `x-qtlink-total` 头的请求必须走原「整包直传」路径，行为与 v1.3.0 完全一致。
+v1.3.0 已发布且真机在跑，这条不能破。
+
+**Web 控制台**：`windows_app/ui/index.html` 单页（约 372 行 JS）+ `console.go` 的 `//go:embed ui/index.html`。
+`go:embed` 的好处是 exe 单文件分发、零外部依赖；代价是改 HTML 必须重新编译。
+**JS 语法检查必做**（写死教训）：
+
+```bash
+awk '/<script>/{flag=1;next}/<\/script>/{flag=0}flag' ui/index.html > /tmp/c.js && node --check /tmp/c.js
+```
+
+JS 里禁止直接写 `"` 转义字面量（工具管道会做实体解析破坏语法），改用 `String.fromCharCode(34)`。
+
+**CORS 三件套缺一不可**（漏了浏览器预检直接拦死跨域上传）：
+
+```go
+Access-Control-Allow-Headers: content-type,x-qtlink-rev,x-qtlink-total,range,x-qtlink-pin
+Access-Control-Expose-Headers: content-range,content-length,x-qtlink-rev
+Access-Control-Allow-Methods: GET,POST,OPTIONS
+```
+
+**设备寻址的确定性（严重隐患修复）**
+
+`PeerTable.items` 是 `map[string]*Peer`，Go 的 map 遍历顺序**每次随机**。原 `snapshot()` 直接遍历 map，
+于是 `cmdList` 打印的「1 号设备」与 `pickPeer(1)` 取到的设备可能不是同一台 —— **用户会把文件发给错的人**。
+修复：`snapshot()` 内用 `sort.SliceStable` 按「在线优先 → 名字 → ID」稳定排序。
+另外 `push`/`pull`/`files` 统一改走 `pickByKey(key string)`，支持序号、全名、名字/IP/ID 片段；
+片段匹配到多台时列候选让用户选，绝不猜。
+
+**Windows 端 CLI 快速验证脚本**（proot 下 REPL 遇 stdin EOF 会立即退出，必须用 FIFO 撑住）：
+
+```bash
+mkfifo /tmp/in; (sleep 120 > /tmp/in &)
+QTLINK_HOME=/tmp/qa nohup ./qtlink-linux < /tmp/in > run.log 2>&1 &
+printf 'list\npush localhost file.bin\nfiles localhost\nexit\n' > /tmp/in
+```
+
+**2026-12-16 实测数据**：续传 1MB + 2MB 合成 3,000,000 字节，源/目标 sha256 完全一致（`a24ee0f8…`），
+`.part` 已清理、文件列表干净；Range `bytes=0-5` → 206 + `Content-Range: bytes 0-5/19`；
+三平台 `go vet` / `gofmt` 全通过；exe 5,944,320 字节；`flutter test` 23/23 全绿。
+
+**产物落盘规范（用户硬性要求）**：`/storage/emulated/0/Download/qitongshebeihulian`，
+v1.4.0 起所有产物（APK / exe / 源码 zip）一律放这里，文件名形如 `qtlink-vN.N.N.apk`、
+`qtlink-windows-amd64.exe`、`qtlink-src-vN.N.N.zip`。
+
 ---
 
 ## 12. 变更记录
@@ -360,6 +423,7 @@ go build -o /tmp/qtlink-linux .
 - 2026-12-16：交付 v1.2.0「发现可靠性 + 状态实时同步 + 蓝牙组网」。根因修复「点查找找不到设备」：原发现层只有被动监听 UDP 广播，vivo/小米热点与企业 AP 的客户端隔离/多播过滤会直接吞包。改为三层兜底——广播 burst 3 轮 × 120ms（含子网定向广播）+ 逐 IP 单播探测（每批 64）+ HTTP `/api/info` 兜底扫描（每批 24、600ms 超时），对端收到 `probe` 立即回广播。根因修复「连上了但在线列表不刷新」：原 `_sweepPeers` 对 `isManual` 直接 continue 导致 `online` 永不翻转，改为 6 秒真实探活循环 + 连续 2 次失败才判离线。新增组网虚拟 IP（10.66.0.0/24，本机 .1，其余 FNV-1a 映射 2~254，持久化）、机型自动识别（`Build.MODEL` 原生通道，如 V2171A）、自动连接开关（45 秒轻扫/关闭后完全不主动发包）。新建 `BleMeshChannel.kt`（328 行）：BLE 广播身份摘要 + GATT 控制特征承载完整身份 JSON + `requestIdentity()` 客户端回读（60 秒节流）+ 双向握手回写 + 低功耗三档 + 不支持广播机型降级只扫描 + `bleEnsurePermission`（Android 12+ 三项权限，`REQ_BLE_PERMISSIONS=10023`）。UI：发现卡片加本机组网地址/机型、全宽查找按钮（查找中进度圈）、自动发现与蓝牙两个开关；设备卡片叠实时在线绿点、在线/离线色块、组网 IP + 实际 IP 双行、链路/机型/蓝牙信号/时延/文件数。`flutter analyze` 0 error（22 项既有 info），`flutter test` 20/20 全绿。修复自纠 4 处：`Peer.key` 为蓝牙占位设备补唯一性（原会撞 `manual||8089` 导致多设备互相覆盖，并保持既有契约不破坏单测）、纯蓝牙占位设备跳过 HTTP 探活、`_sweepPeers` 对蓝牙设备恢复超时判定、`mesh_controller` 补 `dart:convert` 导入。
 - 2026-12-16：交付 v1.3.0「系统集成 + Windows 客户端」。①「断开 WiFi 组网瘫痪」三层根治：NetworkWatcher.kt 监听 ConnectivityManager 网络回调（wifi/cell/eth/other/none 四类）、`NativeBridge` 新增 14 方法（`networkWatchStart/Stop/Snapshot/Poll` 等）、`MeshController._onNetworkChanged` 四步（刷 IP → 清僵尸 peer → 带 300/600/900ms 退避重建 UDP/HTTP socket → burst 5 重播 + 立即探活），原 15 秒轮询改 4 秒巡检 + 事件即时触发。②首启权限引导：`permission_guide.dart`（350 行）逐项实审 6 项权限，260ms 后一键批量授权、被拒项给跳设置；`onboarding.dart` 用 `.onboarded` 文件标记首启；`BootstrapGate` 三态门（null 转圈 / false 引导页 / true 主界面），非首启静默审计缺项只 warn；`HomeShell` 首帧先把首启标记落盘、通知权限通过才 `startForegroundService()`。③常驻通知：前台服务新渠道 `qtlink_mesh_min`（IMPORTANCE_MIN + setSilent + VISIBILITY_SECRET）+ 静态 `buildNotification/updateText`，`_syncNotification()` 动态文案（在线台数+端口 / 待机 / 未运行），3 秒节流 + 内容去重。④控制中心磁贴：新建 `MeshTileService.kt`（102 行，`requestListeningState(ctx, cn)` 带类名）+ 设置页四步引导。⑤隐藏多任务：`applyHideFromRecents` 反射改 `mExcludeFromRecents` + `am.appTasks` 遍历 setTaskDescription（放弃静态 manifest 属性，保证可开关可回滚），设置页带开关 + 失败回滚。⑥外部共享目录：SAF tree URI 授权 + 解码成可读标签（`primary:DCIM`）+ 追加/清空。⑦IP 长按复制（本机组网地址、对端 ip:port 两处）。⑧Windows 客户端（`windows_app/` 10 文件约 1700 行，Go 1.22 零依赖）：同协议 UDP 47777 + HTTP 六接口 + FNV-1a 同款 meshIp 算法 + 逐字符同款 sanitizeName；`GOOS=windows GOARCH=amd64 CGO_ENABLED=0` 交叉编译产出 5,836,800 字节 exe；**实测与真实手机 App v1.2.0 自动发现（model=V2171A）+ 双向传输 31 字节字节一致**。`flutter analyze` 29 项全 info / 0 error。
 - 2026-12-16：v1.3.0 新增文件：`lib/ui/permission_guide.dart`、`lib/ui/system_sections.dart`、`lib/core/onboarding.dart`、`android/.../MeshTileService.kt`、`android/.../NetworkWatcher.kt`、`windows_app/*`。`MeshForegroundService.kt` 重写为单 companion object（曾误加第二个 companion object 必编译失败）。`minSdk` 保持 24（TileService 兼容）。
+- 2026-12-16：交付 v1.4.0「传得稳、看得见」。①断点续传双端同构：Android `http_server.dart` 新增 `_uploadStatus` + `_upload` 支持 `offset`/`x-qtlink-total` + `_download` 支持 `Range`（206/416），Windows `http.go` 同构实现（下载改用标准库 `http.ServeContent`）；`.part` 改确定性命名、重名序号推迟到 rename、未收满保留 `.part`、`offset` 越权返 409；向后兼容（无 `x-qtlink-total` 头走原直传）。②新增 `windows_app/transfer.go`（约 250 行）：`sendFile` 1s/2s/4s 退避重试 + 每轮重查真实偏移、对端 `finalized` 直接跳过；`fetchFile` Range 续传 + 服务端忽略 Range 时回退全量；`decodeJSON` 限 64KB。③新增 Web 控制台：`windows_app/ui/index.html`（17,363 字节 / 272 行 JS）+ `console.go` 的 `//go:embed`，五卡片（本机/设备/传文件/共享目录/日志），拖拽上传接入断点续传 + 串行队列 + 成功失败汇总；新增 `console`/`ui` 命令与 `openURL`（Windows `rundll32 url.dll,FileProtocolHandler`）。④批量与寻址：`cmdPush` 支持多文件 + `expandPaths` 通配符展开去重 + `[i/total]` 进度与汇总；**修复 v1.3.0 遗留严重隐患**——`snapshot()` 遍历 Go map 顺序随机导致 `list` 序号与 `pickPeer` 命中设备错位（会发错文件），改为 `sort.SliceStable` 稳定排序；`push`/`pull`/`files` 统一走 `pickByKey`，支持序号/全名/片段，歧义时列候选；`files` 改表格输出。⑤CORS 补齐 `x-qtlink-total,range,x-qtlink-pin` 与 `Expose-Headers: content-range`，否则浏览器预检拦死跨域续传。⑥`platform`/`model` 不再写死 Windows，按 `runtime.GOOS` 如实回报；新增 `QTLINK_HOME` 便携模式。⑦`flutter analyze` 30 项全 info / 0 error；`flutter test` 23/23 全绿（新增分片续传、偏移越权、Range 206 三条）；`go vet`/`gofmt` 三平台全通过；exe 交叉编译 5,944,320 字节。实测续传 3,000,000 字节 sha256 两端一致、`.part` 正常清理、Range `bytes=0-5` 返回 206。
 
 ## 13. 构建踩坑补充（2026-12-16 v1.1.0 实测）
 
