@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.8.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.8.1-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 

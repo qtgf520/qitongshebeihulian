@@ -1,6 +1,28 @@
 # 更新记录
 本文件记录每个对外版本的功能变化。版本号遵循 `主.次.修` 语义化版本。
 ---
+## v1.8.1 — 2026-12-16 紧急修复
+### 修掉 v1.8.0 的启动崩溃（卡在图标）
+**症状**：v1.8.0 安装后点开只停在启动图标，进不了界面。
+**根因**（就一行路径写错）：AOT 编译器 shim 误指向 `engine/linux-arm64/gen_snapshot`，
+而 libflutter.so 来自 `engine/linux-arm64-release`。两者不是同一 build 配置，
+产物 `libapp.so` 从 6.2MB 涨到 8.3MB，引擎加载时直接崩。
+**证据**：v1.7.0 的 libapp.so = 6,226,904；崩坏的 v1.8.0 = 8,258,520；
+v1.8.1 修后 = 6,292,440。
+**修法**：shim 改指 `linux-arm64-release/gen_snapshot`（同 Dart 3.14.3 release 构建），
+并同时修正 android-arm / android-x64 两个架构（之前也错）。
+### 一条硬教训（已写进工具链）
+AOT shim 的路径必须带 `-release` 后缀，必须与 libflutter.so 同源。
+以后换构建机/升级 Flutter 后，先用 `gen_snapshot --version` 验版本，比 libapp.so 字节数（6.2MB 量级才对）。
+### 为什么没提前发现
+v1.8.0 的验证只看了一业务字符串在 libapp.so 里能不能搜到（能搜到），
+没对比 libapp.so 字节数与上一版的量级差。现在已把「libapp.so 尺寸必须与前一版同一量级」
+列为发版必查项。
+### v1.8.0 的功能全部保留
+Web 控制台单源共享、/console、`/api/throttle`、`/api/scan`、`/api/open-shared`、
+设置页控制台入口——一个不少，本版只是修构建链。
+
+---
 ## v1.8.0 — 2026-12-16
 这一版的主题是：**手机上也能用完整控制台**，并且和电脑端不出现第二份实现。
 ### 控制台单源共享
