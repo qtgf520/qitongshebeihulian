@@ -200,6 +200,11 @@ class MainActivity : FlutterActivity() {
                     "p2pDiscover" -> p2pDiscover(result)
                     "p2pConnect" -> p2pConnect(call.argument<String>("address") ?: "", result)
                     "p2pDisconnect" -> p2pDisconnect(result)
+                    // v1.10.0：P2P 建组（主设备开「独立热点」给对端共享网络）
+                    "p2pCreateGroup" -> p2pCreateGroup(result)
+                    "p2pRemoveGroup" -> p2pRemoveGroup(result)
+                    "p2pGroupInfo" -> p2pGroupInfo(result)
+                    "p2pLocalIp" -> result.success(p2pLocalIp())
                     "pickFiles" -> pickFiles(result)
                     "saveToDownloads" -> saveToDownloads(
                         call.argument<String>("path") ?: "",
@@ -236,6 +241,12 @@ class MainActivity : FlutterActivity() {
                         else MeshForegroundService.stop(applicationContext)
                         prefs().edit().putBoolean("foreground_service_enabled", enable).apply()
                         result.success(true)
+                    }
+                    // v1.10.0：共享网络期间强制持锁，治「黑屏掉线」。
+                    "setShareLock" -> {
+                        val required = call.argument<Boolean>("required") ?: false
+                        MeshForegroundService.setShareLockRequired(applicationContext, required)
+                        result.success(MeshForegroundService.shareLockRequired)
                     }
                     "setAutoStart" -> {
                         val enable = call.argument<Boolean>("enable") ?: false
@@ -440,6 +451,156 @@ class MainActivity : FlutterActivity() {
         }
         return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
+    }
+
+    // ------------------------------------------------ P2P 建组（v1.10.0 新增）
+    //
+    // 用户诉求：「我是主设备，点另一个设备共享网络 → 自动开热点 → 对端自动连上 →
+    // 走我的网络」。这不是系统手机热点，而是 App 自己拉起的 WiFi Direct 组
+    // （相当于一个独立的局域网），对端加入后与本机在同一网段，可直接走本机代理。
+    //
+    // 为什么用 createGroup 而不是 connect：connect 需要先发现目标设备（慢、需用户确认），
+    // 而 createGroup 由主设备单方面建组，系统自动分配 SSID/密码并开启一个 SoftAP 式
+    // 的 P2P 接口，对端只需 joinGroup/connect 到这个组即可，更适合「一拖多」共享。
+    //
+    // 注意：系统分配的 SSID/密码无法在 App 内指定（WifiP2pConfig 不开放该能力），
+    // 所以不做硬编码；对端靠 Wi-Fi P2P 协议自身的协商加入，不需要用户手输密码。
+
+    private fun p2pCreateGroup(result: MethodChannel.Result) {
+        val mgr = p2pManager
+        val ch = p2pChannel
+        if (mgr == null || ch == null) {
+            result.success(mapOf("ok" to false, "reason" to "unsupported"))
+            return
+        }
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)) {
+            result.success(mapOf("ok" to false, "reason" to "no_feature"))
+            return
+        }
+        ensureNearbyPermission(result) {
+            try {
+                // 先移除旧组，避免「已在组中」导致的 BUSY 失败。
+                mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() { doCreateGroup(mgr, ch, result) }
+                    override fun onFailure(reason: Int) { doCreateGroup(mgr, ch, result) }
+                })
+            } catch (t: Throwable) {
+                main.post {
+                    result.success(mapOf("ok" to false, "reason" to "exception:${t.message}"))
+                }
+            }
+        }
+    }
+
+    private fun doCreateGroup(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        result: MethodChannel.Result,
+    ) {
+        try {
+            mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    // 建组成功后回读组信息：SSID/密码/本机 P2P 地址都给前端，
+                    // 方便 UI 明确告诉用户「网络已开，等对端接入」。
+                    main.postDelayed({
+                        try {
+                            mgr.requestGroupInfo(ch) { group ->
+                                val info = HashMap<String, Any?>()
+                                info["ok"] = group != null
+                                info["networkName"] = group?.networkName ?: ""
+                                info["passphrase"] = group?.passphrase ?: ""
+                                info["isGroupOwner"] = group?.isGroupOwner ?: false
+                                info["ownerAddress"] = group?.owner?.deviceAddress ?: ""
+                                info["clientCount"] = group?.clientList?.size ?: 0
+                                result.success(info)
+                            }
+                        } catch (_: Throwable) {
+                            result.success(mapOf("ok" to true))
+                        }
+                    }, 1200)
+                }
+
+                override fun onFailure(reason: Int) {
+                    main.post {
+                        result.success(
+                            mapOf("ok" to false, "reason" to reasonText(reason))
+                        )
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            main.post {
+                result.success(mapOf("ok" to false, "reason" to "exception:${t.message}"))
+            }
+        }
+    }
+
+    private fun p2pRemoveGroup(result: MethodChannel.Result) {
+        val mgr = p2pManager
+        val ch = p2pChannel
+        if (mgr == null || ch == null) {
+            result.success(false)
+            return
+        }
+        try {
+            mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { main.post { result.success(true) } }
+                override fun onFailure(reason: Int) { main.post { result.success(false) } }
+            })
+        } catch (_: Throwable) {
+            main.post { result.success(false) }
+        }
+    }
+
+    private fun p2pGroupInfo(result: MethodChannel.Result) {
+        val mgr = p2pManager
+        val ch = p2pChannel
+        if (mgr == null || ch == null) {
+            result.success(mapOf("ok" to false))
+            return
+        }
+        try {
+            mgr.requestGroupInfo(ch) { group ->
+                val info = HashMap<String, Any?>()
+                info["ok"] = group != null
+                info["networkName"] = group?.networkName ?: ""
+                info["passphrase"] = group?.passphrase ?: ""
+                info["isGroupOwner"] = group?.isGroupOwner ?: false
+                info["ownerAddress"] = group?.owner?.deviceAddress ?: ""
+                info["clientCount"] = group?.clientList?.size ?: 0
+                result.success(info)
+            }
+        } catch (_: Throwable) {
+            result.success(mapOf("ok" to false))
+        }
+    }
+
+    /// 本机在 P2P 组里的 IP（无组时返回空串）。对端靠它拼代理地址。
+    private fun p2pLocalIp(): String {
+        return try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            for (nif in ifaces) {
+                if (!nif.isUp || nif.isLoopback) continue
+                val name = nif.name ?: ""
+                // p2p0 / p2p-wlan0 均为 WiFi Direct 接口
+                if (!name.startsWith("p2p")) continue
+                for (addr in nif.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        return addr.hostAddress ?: ""
+                    }
+                }
+            }
+            ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun reasonText(reason: Int): String = when (reason) {
+        WifiP2pManager.P2P_UNSUPPORTED -> "P2P_UNSUPPORTED"
+        WifiP2pManager.BUSY -> "BUSY"
+        WifiP2pManager.ERROR -> "ERROR"
+        else -> "UNKNOWN($reason)"
     }
 
     private fun ensureNearbyPermission(result: MethodChannel.Result, then: () -> Unit) {

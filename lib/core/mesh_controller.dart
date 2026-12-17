@@ -66,6 +66,10 @@ class MeshController extends ChangeNotifier {
   /// 端口固定取 HTTP 端口 +1，与 HTTP 服务形成「一个给 API/文件，一个给代理」的
   /// 稳定布局，用户只需记住「端口+1 就是共享网络代理端口」。
   Future<void> _syncShareProxy() async {
+    // v1.10.0：先同步持锁。共享一开就持 PARTIAL_WAKE_LOCK，一停就释放。
+    // 这是「黑屏后掉线」的根治点：不持锁时屏幕一关 CPU 进 Doze，
+    // Dart 侧 Timer 全停、心跳停发，对端 12s 就判本机离线。
+    unawaited(_syncShareWakeLock());
     if (!netSharingActive) {
       if (_proxy.running) {
         await _proxy.stop();
@@ -135,7 +139,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.9.0';
+  static const String appVersion = '1.10.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -752,6 +756,118 @@ class MeshController extends ChangeNotifier {
   /// 被授权使用本机网络的设备数。
   int get netSharingCount =>
       store.sharePolicies.values.where((p) => p.allowMeShareTo).length;
+
+  /// v1.10.0：把「是否正在共享网络」同步到原生侧持锁开关。
+  ///
+  /// 屏幕熄灭后 CPU 进 Doze，Dart Timer 全停，心跳/发现停摆，
+  /// 对端 12s 判本机离线 = 用户口中的「黑屏掉线」。
+  /// 加锁后 CPU 在共享期间保持唤醒，链路不断。
+  /// 只在一台设备都没授权时释放，绝不无脑常持（省电）。
+  ///
+  /// 幂等：仅状态变化才打通道，避免每 4s 巡检都发一次跨平台调用。
+  bool _shareLockState = false;
+
+  Future<void> _syncShareWakeLock() async {
+    final want = netSharingActive;
+    if (want == _shareLockState) return;
+    _shareLockState = want;
+    try {
+      await _native.setShareLock(want);
+      logs.info(want ? '已开启共享期唤醒锁（黑屏也保持链路）' : '已释放共享期唤醒锁');
+    } catch (_) {
+      logs.warn('唤醒锁同步失败（不影响共享本身）');
+    }
+    _notify();
+  }
+
+  // ------------------------------------------- P2P 热点共享（v1.10.0 新增）
+
+  /// 本机是否已拉起 P2P 共享热点（主设备视角）。
+  bool _p2pShareOn = false;
+  bool get p2pShareOn => _p2pShareOn;
+
+  /// P2P 组信息快照（SSID / 密码 / 是否组主 / 已连客户端数）。
+  Map<String, dynamic> _p2pGroup = <String, dynamic>{};
+  Map<String, dynamic> get p2pGroup => Map.unmodifiable(_p2pGroup);
+
+  /// 本机在 P2P 接口上的 IP（对端靠拼代理地址）。
+  String _p2pIp = '';
+  String get p2pIp => _p2pIp;
+
+  /// 一键开启 P2P 共享热点（主设备侧）。
+  ///
+  /// 做的事（顺序固定）：
+  /// 1. 拉起 P2P 组（相当于 App 自己的独立热点，非系统手机热点）；
+  /// 2. 开放共享给“所有已授权设备”（把已有策略里的 allowMeShareTo 保持不动，
+  ///    但若一台都未授权则只起组不起代理，避免白开端口）；
+  /// 3. 回读组信息 + P2P IP；
+  /// 4. 强制持锁（黑屏也不掉线）。
+  Future<bool> startP2pShare() async {
+    if (_p2pShareOn) return true;
+    _statusText = '正在开启共享热点…';
+    _notify();
+    final r = await _native.p2pCreateGroup();
+    final ok = r['ok'] == true;
+    if (!ok) {
+      final reason = '${r['reason'] ?? 'unknown'}';
+      _lastError = '共享热点开启失败：$reason';
+      _statusText = _lastError!;
+      logs.error('P2P 建组失败：$reason');
+      _notify();
+      return false;
+    }
+    _p2pGroup = r;
+    _p2pIp = await _native.p2pLocalIp();
+    _p2pShareOn = true;
+    final ssid = '${r['networkName'] ?? ''}';
+    logs.ok('共享热点已开启${ssid.isEmpty ? '' : '：$ssid'}');
+    _statusText = '共享热点已开启，等对端接入';
+    // 起组后立刻持锁，避免用户马上锁屏导致组断开。
+    _shareLockState = true;
+    try {
+      await _native.setShareLock(true);
+    } catch (_) {}
+    // 若有已授权设备，同时把代理拉起来。
+    unawaited(_syncShareProxy());
+    _notify();
+    return true;
+  }
+
+  /// 关闭 P2P 共享热点（连带释放持锁与代理）。
+  Future<void> stopP2pShare() async {
+    if (!_p2pShareOn) return;
+    _statusText = '正在关闭共享热点…';
+    _notify();
+    try {
+      await _native.p2pRemoveGroup();
+    } catch (_) {}
+    _p2pShareOn = false;
+    _p2pGroup = <String, dynamic>{};
+    _p2pIp = '';
+    logs.info('共享热点已关闭');
+    _statusText = '共享热点已关闭';
+    // 释放共享期锁（如果没其他共享在跑）。
+    if (!netSharingActive) {
+      _shareLockState = false;
+      try {
+        await _native.setShareLock(false);
+      } catch (_) {}
+    }
+    _notify();
+  }
+
+  /// 刷新 P2P 组信息（UI 定时/手动调用，未开会静默忽略）。
+  Future<void> refreshP2pGroup() async {
+    if (!_p2pShareOn) return;
+    try {
+      final g = await _native.p2pGroupInfo();
+      if (g['ok'] == true) {
+        _p2pGroup = g;
+        _p2pIp = await _native.p2pLocalIp();
+        _notify();
+      }
+    } catch (_) {}
+  }
 
   /// 对端通过 POST /api/share 请求借用本机网络。
   ///

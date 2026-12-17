@@ -1,6 +1,29 @@
 # 更新记录
 本文件记录每个对外版本的功能变化。版本号遵循 `主.次.修` 语义化版本。
 ---
+## v1.10.0 — 2026-12-17  黑屏掉线根治 + 权限直进 + P2P 独立热点共享
+### 一、黑屏就掉线：唤醒锁默认关着，Dart 定时器全部停摆
+`MeshForegroundService.acquireWakeLock()` 只在 `wakeLockEnabled` 为真时调用，而该标志默认 `false`。屏幕熄灭后 CPU 进 Doze，Dart 侧 4s 巡检 / 6s 探活 / 15s IP 刷新 / 45s 自动发现全部停摆，UDP 心跳断发，对端 12 秒无心跳判本机离线。
+- 新增 `shareLockRequired` 标志与 `needWakeLock = wakeLockEnabled || shareLockRequired`
+- 共享网络活跃时自动持 `PARTIAL_WAKE_LOCK`，无共享时释放（不做无脑常持，不燃电）
+- 持锁上限 12 小时防泄漏，`onDestroy` / `ACTION_STOP` 必须释放
+- Dart 侧 `_syncShareWakeLock()` 幂等同步，避免 4 秒巡检每次都打跨平台通道
+### 二、权限已授予则直进主界面
+`BootstrapGate._check()` 以前只判 `Onboarding.isDone()`，而 `markDone()` 写在 `HomeShell` 首帧回调里，进程提前被杀就永远判首启。现改为同时校验四项权限状态，全已授予则直接进 HomeShell，只有真缺才走引导页。
+### 三、P2P 独立热点共享（非系统手机热点）
+用 WiFi Direct `createGroup` 自建独立组，不动系统手机热点 API。主设备点一下，自己拉起独立热点；附近装了本 App 的设备在「附近设备」里直接看到并点连接，无需手输密码。
+- 原生新增 `p2pCreateGroup` / `p2pRemoveGroup` / `p2pGroupInfo` / `p2pLocalIp`
+- 建组前先 `removeGroup` 清旧组避免 BUSY，成功后 1200ms 回读组信息拿 SSID/密码/本机 IP/已连台数
+- `P2P_UNSUPPORTED` / `BUSY` / `ERROR` 转为可读提示，不再只报错码
+- UI 新增「共享热点（P2P 独立网络）」卡片，展示 SSID、密码、本机 P2P 地址、已连台数，带防连点保护
+### 四、开发指南新增第 12～15 章
+把本次踩过的坑全部写进 `DEV_GUIDE.md`：AOT 快照平台不匹配、唤醒锁默认关闭、权限已授仍跳引导页、P2P 共享网络架构。
+### 验证
+- `flutter analyze` 31 条全为 info 级，零 error 零 warning
+- `flutter test` 47 条全部通过
+- `libapp.so` 快照串含 `arm64 android compressed-pointers`
+- Windows 产物名带版本号：`qtlink-windows-amd64-v1.10.0.exe`
+---
 ## v1.9.0 — 2026-12-17  真·修复启动崩溃 + 补齐 v1.6～v1.8 全部功能
 ### 真凶找到了（logcat 实锤，不是猜的）
 APP 卡在启动图标的真实原因，真机 logcat 一句话就撂明白了：

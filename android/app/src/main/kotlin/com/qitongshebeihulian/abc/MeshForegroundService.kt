@@ -133,6 +133,44 @@ class MeshForegroundService : Service() {
             } catch (_: Throwable) {
             }
         }
+        /**
+         * v1.10.0 新增：共享网络期间的「必持锁」标志。
+         *
+         * 与 [wakeLockEnabled] 的区别（两者是「或」关系，任一为真就持锁）：
+         * - wakeLockEnabled  ：用户在设置里手动开的「极致保活」，长期有效；
+         * - shareLockRequired：正在给对端共享网络时由 Dart 侧动态置位。
+         *
+         * 为什么共享网络必须持锁：屏幕一关 CPU 进 Doze，Dart 侧 Timer 全停，
+         * 代理端口虽然还在监听但心跳/发现停摆，对端 12s 后判本机离线，
+         * 用户看到的就是「黑屏=掉线」。只在我们自己的功能依赖网络时持锁，
+         * 不做无脑常持，避免白白耗电。
+         */
+        @Volatile
+        var shareLockRequired = false
+            private set
+
+        /** 是否需要持锁：用户手动开保活 || 正在共享网络。 */
+        val needWakeLock: Boolean
+            get() = wakeLockEnabled || shareLockRequired
+
+        /** 当前存活的服务实例指针（供静态方法直接操作锁，避免再发一次 start 命令）。 */
+        @Volatile
+        private var instance: MeshForegroundService? = null
+
+        /**
+         * Dart 侧设置「当前是否在共享网络」，并立即同步锁状态。
+         *
+         * 幂等：值没变时直接返回，避免高频调用反复 acquire/release。
+         */
+        fun setShareLockRequired(ctx: Context, required: Boolean) {
+            if (shareLockRequired == required) return
+            shareLockRequired = required
+            Log.i(TAG, "shareLockRequired=$required -> needWakeLock=$needWakeLock")
+            // 服务没跑起来时只记标志，等 start() 后由 onStartCommand 统一持锁。
+            if (!running) return
+            val inst = instance ?: return
+            if (needWakeLock) inst.acquireWakeLock() else inst.releaseWakeLock()
+        }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -157,7 +195,10 @@ class MeshForegroundService : Service() {
                 // 且前台服务类型要与 manifest 声明一致（connectedDevice 已声明）。
                 startForeground(NOTIF_ID, buildNotification(applicationContext, "组网服务运行中"))
                 running = true
-                if (wakeLockEnabled) acquireWakeLock()
+                instance = this
+                // v1.10.0：持锁判定从「只看手动开关」改为「手动开关 || 正在共享网络」。
+                // 黑屏掉线的根因就在这里——旧逻辑默认不持锁，屏幕一关 Timer 全停。
+                if (needWakeLock) acquireWakeLock() else releaseWakeLock()
                 MeshTileService.requestUpdate(applicationContext)
             }
         }
@@ -182,6 +223,8 @@ class MeshForegroundService : Service() {
     override fun onDestroy() {
         releaseWakeLock()
         running = false
+        // v1.10.0：清实例指针，避免静态方法操作到已销毁的服务。
+        if (instance === this) instance = null
         MeshTileService.requestUpdate(applicationContext)
         super.onDestroy()
     }

@@ -448,3 +448,106 @@ v1.4.0 起所有产物（APK / exe / 源码 zip）一律放这里，文件名形
 
 ### frpc 与 strip 的冲突
 - `jniLibs/arm64-v8a/libfrpc.so` 是 statically linked 可执行文件（chmod 755），APK 内会保留其可执行属性；不要对其执行 strip，否则可能破坏 Go 运行时元数据。
+
+---
+
+## 12. 【必读】启动崩溃根因：AOT 快照平台不匹配（2026-12-17 v1.9.0 实测定位）
+
+### 12.1 症状与真凶
+v1.6.0～v1.8.1 全部安装后卡在启动图标，进程活着但界面永不出。真机 logcat 实锤：
+```
+E/flutter: CreateRootIsolate failed: Snapshot not compatible with the current VM configuration:
+  snapshot requires '... arm64 linux no-compressed-pointers'
+  but the VM has    '... arm64 android compressed-pointers'
+```
+**AOT 快照编成了 linux 目标，Android 引擎要 android + compressed-pointers。引擎拒绝创建 root isolate。**
+
+### 12.2 唯一可靠判据（不要再用文件大小判断！）
+```bash
+unzip -o -q app-release.apk lib/arm64-v8a/libapp.so -d /tmp/chk
+strings -a /tmp/chk/lib/arm64-v8a/libapp.so | grep -oE 'product[^"]{0,160}' | head -1
+```
+必须输出含 **`arm64 android compressed-pointers`**。若输出 `arm64 linux no-compressed-pointers`，该包必然卡图标。
+
+| 版本 | 快照配置 | 结果 |
+|---|---|---|
+| v1.5.0 | arm64 android compressed-pointers | ✅ |
+| v1.6.0/v1.7.0/v1.8.1 | arm64 linux no-compressed-pointers | ❌ |
+| v1.9.0 起 | arm64 android compressed-pointers | ✅ |
+
+### 12.3 为什么之前两次误判都错了
+- 误判一：以为 shim 少了 `-release` 后缀 → 改完仍崩。
+- 误判二：以为 libapp.so 字节数与上一版接近就安全（v1.6.0 与 v1.7.0 同为 6,226,904 字节，两版都跑不起来）。
+- **正解**：gen_snapshot 的 shim 必须用 box64 跑 x86_64 版：
+  `/root/flutter/bin/cache/artifacts/engine/android-arm64-release/linux-x64/gen_snapshot`，
+  不能用原生 aarch64（`engine/linux-arm64-release/gen_snapshot` 产出 linux 目标）。
+  android-arm-release / android-arm64-release / android-x64-release 三目录的 `linux-arm64/gen_snapshot` 都要对齐（备份 bak_v150 / bak_v160）。
+
+### 12.4 每版发版前强制三查
+1. `strings libapp.so \| grep product` → 必须 `android compressed-pointers`
+2. `aapt2 dump badging app-release.apk \| head -1` → versionName/versionCode 对
+3. `apksigner verify --print-certs` → 签名 SHA-1 与历史一致（98a40dd4…）
+
+---
+
+## 13. 【必读】黑屏掉线根因：唤醒锁默认关闭（2026-12-17 v1.10.0 定位）
+
+### 13.1 症状
+屏幕关闭（黑屏）后几分钟内，对端在在线列表里变灰/掉线；亮屏又恢复。
+
+### 13.2 根因
+`MeshForegroundService.wakeLockEnabled` 默认 **false**，且前台服务本身刻意不持锁（`acquireWakeLock` 只在用户显式开启「极致保活」时调用）。
+后果：屏幕一关，CPU 进深度休眠（Doze），**Dart 侧所有 Timer 停摆** —— 心跳不再发、UDP 发现停止、探活循环冻结。
+对端 12 秒收不到心跳就判本机离线，于是出现「黑屏=掉线」。
+
+### 13.3 正确修法（v1.10.0 起）
+- 不搞「无脑常持 wakelock」（会显著耗电）。
+- **共享网络活跃时自动持 PARTIAL_WAKE_LOCK**；无共享时释放。
+- 前台服务 `onStartCommand` 里对 wakeLock 做**到期续期**（当前上限 12h，必须在 `onDestroy`/`ACTION_STOP` 保证释放，否则泄漏）。
+- 判据：`wakeLockEnabled || netSharingActive`。
+
+### 13.4 自启「写了却没生效」的真相
+- `BootReceiver` 只读 `auto_start_on_boot`，默认 **false**；用户没在设置里开启，开机就不会拉服务。
+- 只拉 `MeshForegroundService`（Kotlin 空壳），**不会重建 FlutterEngine**，所以 Dart 侧的 HTTP/UDP 全都不会启动。
+- 结论：开机自启必须把真实服务跑起来，不能只起一个空壳前台服务。
+
+---
+
+## 14. 【必读】权限已授予仍跳引导页（2026-12-17 v1.10.0 修复）
+
+### 14.1 症状
+第二次以后启动，所有权限都已授予，仍会先弹权限引导页，要用户再点一次「继续」。
+
+### 14.2 根因
+`BootstrapGate` 只看 `Onboarding.isDone()`。若 `HomeShell` 首帧里的 `Onboarding.markDone()` 因进程被提前杀掉没写成功，就永远判为首启。
+而且非首启分支只 warn 不检查「权限是否真的齐全」。
+
+### 14.3 正确逻辑
+```
+启动 → 读 Onboarding 标记 → 同时跑 permissionAudit
+  → 权限全部授予（notification+nearby [+bluetooth若开启] + battery）→ 直接 HomeShell，并补写 markDone
+  → 有缺项或未 onboarded → PermissionGuidePage
+```
+关键：**权限齐全这一条件本身就足以判定直接进主界面**，不再依赖 onbording 标记是否写入成功。
+
+---
+
+## 15. P2P 共享网络架构（v1.10.0 起）
+
+### 15.1 目标语义（用户原话）
+「我是主设备，点击另一个设备共享网络 → 自动开热点/蓝牙 → 对端自动连上 → 走我的网络」。
+不是系统手机热点，是 App 自己拉起的 P2P 组（类同互传 App 的独立热点）。
+
+### 15.2 实现分层
+| 层 | 职责 |
+|---|---|
+| WifiP2pManager createGroup | 主设备建组（系统分配 SSID/密码，App 内不硬编码） |
+| WifiP2pManager connect / joinGroup | 对端加入同一组 |
+| 组网 IP 互通 | P2P 组通常为 192.168.49.x，先用 UDP 47777 发现互认 |
+| 代理引擎 | 主设备 `_syncShareProxy()` 起 SOCKS5+HTTP（HTTP 端口+1） |
+| 对端 | 拿到主设备 P2P IP + 代理端口后，把代理指向它 |
+
+### 15.3 约束
+- 部分 ROM（vivo/小米）createGroup 需要用户在系统弹窗二次确认，不能假设静默成功。
+- 没有 WiFi Direct 的机型降级为「同 WiFi + 手动授权」，不得崩溃。
+- P2P 组建立后，主设备必须自动持 wakelock（见第 13 章）。

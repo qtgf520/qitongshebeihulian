@@ -17,6 +17,9 @@ class MeshPage extends StatefulWidget {
 class _MeshPageState extends State<MeshPage> {
   final MeshController c = MeshController.instance;
   bool _scanning = false;
+
+  /// 共享热点开关进行中（防重复点击）。
+  bool _busyShare = false;
   List<Map<String, dynamic>> _p2pDevices = const [];
 
   Future<void> _toast(String msg, {bool error = false}) async {
@@ -52,6 +55,8 @@ class _MeshPageState extends State<MeshPage> {
                 const QtSectionTitle('网络共享（本机作出口）'),
                 _shareProxyCard(),
               ],
+              const QtSectionTitle('共享热点（P2P 独立网络）'),
+              _p2pShareCard(),
               const QtSectionTitle('附近设备（WiFi 直连）'),
               _p2pCard(),
               const QtSectionTitle('手动添加设备'),
@@ -580,6 +585,34 @@ class _MeshPageState extends State<MeshPage> {
   }
 
   /// 切换「借用对方网络」。
+  /// 一键开/关共享热点（v1.10.0）。
+  ///
+  /// 设计要点：
+  /// - 开启失败不吞错：把原生返回的 reason 直接 toast 给用户，便于判断
+  ///   是 ROM 不支持、需要二次授权，还是 BUSY；
+  /// - 成功后刷新一次组信息（SSID/密码/已连台数），UI 立刻可见；
+  /// - 全程置 _busyShare 防连点（建组是异步的，连点会撞 BUSY）。
+  Future<void> _toggleShare() async {
+    if (_busyShare) return;
+    setState(() => _busyShare = true);
+    try {
+      if (c.p2pShareOn) {
+        await c.stopP2pShare();
+        await _toast('共享热点已关闭');
+      } else {
+        final ok = await c.startP2pShare();
+        if (ok) {
+          await c.refreshP2pGroup();
+          await _toast('共享热点已开启，等对端接入');
+        } else {
+          await _toast(c.lastError ?? '开启失败', error: true);
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _busyShare = false);
+    }
+  }
+
   Future<void> _toggleShareToMe(Peer p) async {
     final policy = c.sharePolicyOf(p.id);
     final next = !policy.allowShareToMe;
@@ -749,6 +782,121 @@ class _MeshPageState extends State<MeshPage> {
       trailing: IconButton(
         icon: const Icon(Icons.more_horiz, color: QtColors.textMuted),
         onPressed: () => _peerSheet(p),
+      ),
+    );
+  }
+
+  /// 共享热点卡片（v1.10.0）。
+  ///
+  /// 用户原话：「我是主设备，点另一个设备共享网络 → 自动开热点给对端」。
+  /// 这里就是那个「开热点」的按钮：一键拉起 P2P 独立组，系统自动分配
+  /// SSID/密码并开启接口，对端搜索到后在下方「附近设备」里连上即可。
+  Widget _p2pShareCard() {
+    final on = c.p2pShareOn;
+    final g = c.p2pGroup;
+    final ssid = '${g['networkName'] ?? ''}';
+    final pwd = '${g['passphrase'] ?? ''}';
+    final clients = g['clientCount'] ?? 0;
+    final ip = c.p2pIp;
+    return QtCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                on ? Icons.wifi_tethering : Icons.wifi_tethering_off,
+                size: 18,
+                color: on ? QtColors.cyan : QtColors.textMuted,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  on ? '共享热点已开启' : '未开启共享热点',
+                  style: const TextStyle(fontSize: 13, color: QtColors.text),
+                ),
+              ),
+              if (on)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: QtColors.cyan.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    '$clients 台已连',
+                    style: const TextStyle(fontSize: 11, color: QtColors.cyan),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            on
+                ? '这是 App 自己的独立热点（非系统热点）。对端在下方「附近设备」搜到本机名下的直连设备后点连接即可接入，无需手动输密码。'
+                : '开启后本机会拉起一个独立 P2P 网络，附近其他装了本 App 的设备可直接接入并借用本机网络上网。',
+            style: const TextStyle(fontSize: 11.5, color: QtColors.textMuted, height: 1.5),
+          ),
+          if (on && (ssid.isNotEmpty || ip.isNotEmpty)) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: QtColors.surfaceAlt,
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (ssid.isNotEmpty)
+                    Text('网络名：$ssid',
+                        style: const TextStyle(fontSize: 11.5, color: QtColors.text)),
+                  if (pwd.isNotEmpty)
+                    Text('密码：$pwd',
+                        style: const TextStyle(fontSize: 11.5, color: QtColors.text)),
+                  if (ip.isNotEmpty)
+                    Text('本机 P2P 地址：$ip',
+                        style: const TextStyle(fontSize: 11.5, color: QtColors.cyan)),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: on
+                    ? OutlinedButton.icon(
+                        onPressed: _busyShare ? null : _toggleShare,
+                        icon: const Icon(Icons.stop_circle_outlined, size: 17),
+                        label: const Text('关闭共享热点'),
+                      )
+                    : FilledButton.icon(
+                        onPressed: _busyShare ? null : _toggleShare,
+                        icon: _busyShare
+                            ? const SizedBox(
+                                width: 15,
+                                height: 15,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2, color: Colors.white),
+                              )
+                            : const Icon(Icons.wifi_tethering, size: 17),
+                        label: Text(_busyShare ? '开启中…' : '开启共享热点'),
+                      ),
+              ),
+              if (on) ...[
+                const SizedBox(width: 10),
+                OutlinedButton(
+                  onPressed: () async {
+                    await c.refreshP2pGroup();
+                    await _toast('已刷新组信息');
+                  },
+                  child: const Text('刷新'),
+                ),
+              ],
+            ],
+          ),
+        ],
       ),
     );
   }

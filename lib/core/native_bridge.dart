@@ -117,6 +117,15 @@ class NativeBridge {
     return raw.map((k, v) => MapEntry(k.toString(), v));
   }
 
+  /// 设置分享锁：共享网络期间强制持 CPU 唤醒锁（治「黑屏掉线」）。
+  ///
+  /// 返回原生侧最终生效的标志位。非 Android 平台恒返回 false。
+  Future<bool> setShareLock(bool required) async {
+    if (!isAndroid) return false;
+    final ok = await _invoke<bool>('setShareLock', {'required': required});
+    return ok ?? false;
+  }
+
   /// WiFi Direct 状态（支持 / 已连 / 本机 P2P 地址）。
   Future<Map<String, dynamic>> p2pStatus() async {
     final raw = await _invoke<Map<dynamic, dynamic>>('p2pStatus');
@@ -144,6 +153,42 @@ class NativeBridge {
   Future<bool> p2pDisconnect() async {
     final ok = await _invoke<bool>('p2pDisconnect');
     return ok ?? false;
+  }
+
+  // ------------------------------------------------- P2P 建组（v1.10.0 新增）
+
+  /// 主设备建组（相当于开一个「App 自己的独立热点」）。
+  ///
+  /// 返回字段：`ok` / `networkName`（系统分配 SSID）/ `passphrase` /
+  /// `isGroupOwner` / `ownerAddress` / `clientCount` / `reason`（失败原因）。
+  ///
+  /// 为什么不需要用户输密码：Wi-Fi Direct 的入组是设备间协议协商完成的，
+  /// SSID/密码由系统分配并只在两端内部流转，用户无感。
+  Future<Map<String, dynamic>> p2pCreateGroup() async {
+    if (!isAndroid) return <String, dynamic>{'ok': false, 'reason': 'not_android'};
+    final raw = await _invoke<Map<dynamic, dynamic>>('p2pCreateGroup');
+    if (raw == null) return <String, dynamic>{'ok': false, 'reason': 'null'};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 移除 P2P 组（关闭共享热点）。
+  Future<bool> p2pRemoveGroup() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('p2pRemoveGroup') ?? false;
+  }
+
+  /// 读取当前 P2P 组信息（未建组时 ok=false）。
+  Future<Map<String, dynamic>> p2pGroupInfo() async {
+    if (!isAndroid) return <String, dynamic>{'ok': false};
+    final raw = await _invoke<Map<dynamic, dynamic>>('p2pGroupInfo');
+    if (raw == null) return <String, dynamic>{'ok': false};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 本机在 P2P 接口（p2p0）上的 IPv4 地址；不在组内时为空串。
+  Future<String> p2pLocalIp() async {
+    if (!isAndroid) return '';
+    return await _invoke<String>('p2pLocalIp') ?? '';
   }
 
   /// 打开系统文件选择器，返回选中的文件（名称/大小/可读路径）。

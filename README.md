@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.9.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.10.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -39,6 +39,33 @@
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
 
+## v1.10.0：黑屏不掉线 + 权限直进 + P2P 独立热点
+这一版解决三件事：黑屏就掉线、每次启动都跳权限页、以及一个新能力——不用系统手机热点，自己拉起独立 P2P 网络把网借给附近设备。
+### 黑屏掉线的真因
+唤醒锁一直没被拿到。`wakeLockEnabled` 默认 `false`，`acquireWakeLock()` 根本不会走。屏幕一熄，CPU 进 Doze，Dart 侧所有 `Timer.periodic`（4s 巡检、6s 探活、15s IP 刷新、45s 自动发现）全停，UDP 心跳一停就被对端 12 秒判死。亮屏后定时器恢复所以自己又活了——就是你看到的「黑屏=掉线」。
+修法不是常持锁燃电，而是：**共享网络活跃时自动持 PARTIAL_WAKE_LOCK，没共享时释放**；持锁设 12 小时上限防泄漏。
+### 为什么“写了自启”还是掉
+`BootReceiver` 默认读 `auto_start_on_boot=false` 直接 skip；即便开了，它也只调 `MeshForegroundService.start()`，而该服务是纯 Kotlin 空壳，不重建 FlutterEngine，Dart 侧的 HTTP/UDP/代理引擎全不启动。这个架构问题已写进 DEV_GUIDE 第 13.4 节。
+### 权限已给就直接进界面
+以前只看 `Onboarding.isDone()`，而那个标记写在主界面首帧回调里，进程被提前杀就永远判首启。现在直接查四项权限实时状态，齐了就进主界面，真缺才弹引导。
+### P2P 独立热点共享（新能力）
+不用系统手机热点，走 WiFi Direct `createGroup` 自建独立组：
+
+| 项目 | 说明 |
+|---|---|
+| 主设备 | 「组网」页里点「开启共享热点」，自己拉起一个独立 P2P 网络 |
+| 对端设备 | 在「附近设备」里看到主设备，点连接即可，**不用手输密码** |
+| 展示信息 | SSID、密码、本机 P2P 地址、已连台数 |
+
+原生新增 `p2pCreateGroup`、`p2pRemoveGroup`、`p2pGroupInfo`、`p2pLocalIp`，建组前先清旧组避免 BUSY，失败码转人话提示。
+### 开发指南新增 4 章
+`DEV_GUIDE.md` 新增第 12～15 章：AOT 快照平台不匹配、唤醒锁默认关闭、权限已授仍跳引导页、P2P 共享网络架构。
+### 验证
+- `flutter analyze` 零 error 零 warning（31 条均为 info）
+- `flutter test` 47 条全部通过
+- `libapp.so` 快照串含 `arm64 android compressed-pointers`
+- Windows 产物名带版本号：`qtlink-windows-amd64-v1.10.0.exe`
+---
 ## v1.9.0：启动崩溃真正修好了（真机 logcat 实锤）
 v1.6.0～v1.8.1 装上后卡在启动图标，这一版找到并修掉了真因。
 ### 真凶是什么
