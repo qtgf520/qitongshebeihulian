@@ -637,4 +637,4 @@ UI 引擎：FlutterActivity 默认引擎 + 通道 .../native（main isolate）
 - **`String` 没有 `forEachLine`**（只有 `File`/`BufferedReader` 版），用 `lineSequence().forEach {}`。
 ## 变更记录追加
 - 2026-12-20：v1.12.0 交付。端口清单互通（自动获取本机端口 + 对端可看/复制/打开 + 单设备详情页 + Shizuku 引导）。备份 `/root/backup_ws/backup_20261220_1054_v1120_pre/src.tar.gz`。
-- 2026-12-20：v1.13.0 交付。端口清单改为「直读 → Shizuku 授权 → 降级」三级 + 来源标注（`source/full`、`portsSource/portsFull`）+ 首页授权引导 + 对端详情页来源展示；修 IPv6 地址解码与包可见性导致的归属空白。备份 `/root/backup_ws/backup_20261220_1420_v1130/src.tar.gz`（定稿前）。
+- 2026-12-20：v1.13.0 交付。端口清单改为「直读 → Shizuku 授权 → 降级」三级 + 来源标注（`source/full`、`portsSource/portsFull`）+ 首页授权引导 + 对端详情页来源展示；修 IPv6 地址解码与包可见性导致的归属空白。备份 `/root/backup_ws/backup_20261220_1420_v1130/src.tar.gz`（定稿前）、`backup_20261220_1830_v1130_final/src.tar.gz`（终结存档）。commit 6d516ce / tag v1.13.0 / Release id 490289140（三资产 apk 31,508,529 + exe 6,026,240 + src 7,696,550）。
