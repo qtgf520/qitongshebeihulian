@@ -131,15 +131,18 @@ class MeshController extends ChangeNotifier {
     },
     // 打开共享目录：Android 无「资源管理器」，改为唤起系统文件管理器定位目录。
     onOpenShared: _openSharedDir,
+    // 本机监听端口清单（v1.12.0）：对端经 /api/ports 或 /api/info 拿同一份。
+    portsOf: () => _localPorts,
   );
 
   late final DiscoveryService _discovery = DiscoveryService(
     identityOf: () => store.identity,
     ipListOf: () => ips,
     onPeer: _onPeerBeacon,
+    portCountOf: () => _localPorts.length,
   );
 
-  static const String appVersion = '1.11.0';
+  static const String appVersion = '1.12.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -194,6 +197,89 @@ class MeshController extends ChangeNotifier {
 
   /// 主动查找/扫网进行中（防止重复触发叠加耗电）。
   bool _scanning = false;
+
+  // ------------------------------------------------- 本机端口清单（v1.12.0）
+
+  /// 本机监听端口缓存（init 与每 30s 定时器刷新）。
+  final List<LocalPortInfo> _localPorts = <LocalPortInfo>[];
+
+  /// 对端端口缓存：peerKey → (list, fetchedAt)，10s 内不重复拉取。
+  final Map<String, _PeerPorts> _peerPorts = <String, _PeerPorts>{};
+
+  /// 端口刷新进行中（防并发叠打）。
+  bool _portsRefreshing = false;
+
+  Timer? _portsTimer;
+
+  /// 当前缓存（http_server 的 portsOf 回调读它）。
+  List<LocalPortInfo> get localPorts => List<LocalPortInfo>.unmodifiable(_localPorts);
+
+  /// 刷新本机端口清单（init 首次调用 + 定时器周期调用，手动也可）。
+  Future<void> refreshLocalPorts() async {
+    if (_portsRefreshing) return;
+    _portsRefreshing = true;
+    try {
+      _localPorts
+        ..clear()
+        ..addAll(await _native.localPorts());
+      // 对端列表也顺带刷新一遍（仅在线且有 IP 的），
+      // 保证「点设备进去看端口」时数据是热的，无需等 10s 缓存过期。
+      unawaited(_refreshPeerPorts());
+    } finally {
+      _portsRefreshing = false;
+    }
+    _notify();
+  }
+
+  /// 拉某台对端的端口清单（GET 对端 /api/ports，10s 内复用缓存）。
+  Future<List<LocalPortInfo>> remotePorts(Peer peer) async {
+    final key = peer.key;
+    final now = DateTime.now();
+    final hit = _peerPorts[key];
+    if (hit != null && now.difference(hit.fetchedAt) < const Duration(seconds: 10)) {
+      return List<LocalPortInfo>.unmodifiable(hit.ports);
+    }
+    if (peer.ip.isEmpty) return const <LocalPortInfo>[];
+    try {
+      final data = await MiniHttp.getJsonList(
+        'http://${peer.ip}:${peer.port}/api/ports',
+        key: 'ports',
+        timeout: const Duration(seconds: 3),
+      );
+      final out = <LocalPortInfo>[];
+      for (final item in data) {
+        if (item is Map) {
+          out.add(LocalPortInfo.fromJson(
+              item.map((k, v) => MapEntry(k.toString(), v))));
+        }
+      }
+      _peerPorts[key] = _PeerPorts(out, now);
+      return List<LocalPortInfo>.unmodifiable(out);
+    } catch (_) {
+      // 拉不到不报错：保留旧缓存（若有），让 UI 展示「获取失败」而不是崩。
+      return hit?.ports ?? const <LocalPortInfo>[];
+    }
+  }
+
+  /// 后台批量刷新全部在线对端的端口（内部节流，不单独触发 UI 重建）。
+  Future<void> _refreshPeerPorts() async {
+    for (final p in onlinePeers) {
+      if (p.ip.isEmpty) continue;
+      final now = DateTime.now();
+      final hit = _peerPorts[p.key];
+      if (hit != null && now.difference(hit.fetchedAt) < const Duration(seconds: 30)) {
+        continue;
+      }
+      unawaited(_fetchPeerPorts(p));
+    }
+  }
+
+  Future<void> _fetchPeerPorts(Peer p) async {
+    try {
+      await remotePorts(p);
+    } catch (_) {}
+  }
+
 
   // ------------------------------------------------- 状态总线 / 链路 / 中继
 
@@ -398,6 +484,12 @@ class MeshController extends ChangeNotifier {
       // 原生 NetworkCallback 一上报，立刻重建 UDP/HTTP socket 并清僵尸 peer。
       unawaited(_bootNetworkWatch());
 
+      // 本机端口清单：首刷一次 + 每 30s 定时刷（v1.12.0）。
+      unawaited(refreshLocalPorts());
+      _portsTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+        unawaited(refreshLocalPorts());
+      });
+
       _inited = true;
       _statusText = _http.running
           ? '已就绪 · 端口 ${_http.port}'
@@ -422,6 +514,7 @@ class MeshController extends ChangeNotifier {
     _autoScanTimer?.cancel();
     _blePollTimer?.cancel();
     _netPollTimer?.cancel();
+    _portsTimer?.cancel();
     unawaited(_native.networkWatchStop());
     if (_bleUp) unawaited(_native.bleStop());
     arbiter.dispose();
@@ -1952,4 +2045,11 @@ class MeshController extends ChangeNotifier {
   /// 生成一条转发规则的 id。
   String newForwardId() =>
       'fwd-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
+}
+
+/// 对端端口缓存项（v1.12.0）：端口列表 + 抓取时间，供 10s/30s 节流判定。
+class _PeerPorts {
+  _PeerPorts(this.ports, this.fetchedAt);
+  final List<LocalPortInfo> ports;
+  final DateTime fetchedAt;
 }

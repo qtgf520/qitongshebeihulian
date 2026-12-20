@@ -436,6 +436,87 @@ class NativeBridge {
     if (!isAndroid) return false;
     return await _invoke<bool>('updateNotification', {'text': text}) ?? false;
   }
+
+  // ------------------------------------------------------ 本机端口清单（v1.12.0）
+
+  /// 读取本机所有监听端口（TCP LISTEN + UDP 绑定）。
+  ///
+  /// Android 侧走原生 `/proc/net/tcp|tcp6|udp|udp6` 零权限解析，归属应用
+  /// 用 uid 反查包名；非 Android 平台（桌面调试）走 `netstat` 兜底。
+  Future<List<LocalPortInfo>> localPorts() async {
+    if (!isAndroid) return _localPortsFromNetstat();
+    final raw = await _invoke<List<dynamic>>('localPorts');
+    if (raw == null) return const [];
+    final out = <LocalPortInfo>[];
+    for (final item in raw) {
+      if (item is Map) {
+        out.add(LocalPortInfo.fromJson(
+            item.map((k, v) => MapEntry(k.toString(), v))));
+      }
+    }
+    return out;
+  }
+
+  /// 桌面兜底：解析 netstat 输出（无 netstat 时返回空表，不抛错）。
+  Future<List<LocalPortInfo>> _localPortsFromNetstat() async {
+    try {
+      final r = Platform.isWindows
+          ? await Process.run('netstat', ['-ano', '-p', 'TCP'])
+          : await Process.run('sh', ['-c', 'netstat -lntu 2>/dev/null']);
+      final text = '${r.stdout}';
+      final out = <LocalPortInfo>[];
+      final seen = <String>{};
+      for (final line in text.split('\n')) {
+        final cols = line.trim().split(RegExp(r'\s+'));
+        if (cols.length < 4) continue;
+        final proto = cols[0].toLowerCase();
+        if (!proto.startsWith('tcp') && !proto.startsWith('udp')) continue;
+        final local = cols[1];
+        final st = cols.length > 3 ? cols[3].toUpperCase() : '';
+        if (proto.startsWith('tcp') &&
+            st.isNotEmpty &&
+            !st.contains('LISTEN') &&
+            !st.contains('LISTENING')) {
+          continue;
+        }
+        final i = local.lastIndexOf(':');
+        if (i <= 0) continue;
+        final port = int.tryParse(local.substring(i + 1));
+        if (port == null || port <= 0) continue;
+        final addr = local.substring(0, i).replaceAll('[', '').replaceAll(']', '');
+        final norm = (addr == '0.0.0.0' || addr == '::' || addr == '*')
+            ? '*'
+            : addr;
+        final key = '$proto:$port:$norm';
+        if (!seen.add(key)) continue;
+        out.add(LocalPortInfo(
+          port: port,
+          protocol: proto.startsWith('udp') ? 'udp' : 'tcp',
+          localAddr: norm,
+          endpoint: '$norm:$port',
+        ));
+      }
+      out.sort((a, b) {
+        final c = a.protocol.compareTo(b.protocol);
+        return c != 0 ? c : a.port.compareTo(b.port);
+      });
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 是否已安装 Shizuku（用于「adb 授权」引导入口）。
+  Future<bool> shizukuInstalled() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('shizukuInstalled') ?? false;
+  }
+
+  /// 拉起 Shizuku App 引导授权；未安装返回 false。
+  Future<bool> openShizuku() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('openShizuku') ?? false;
+  }
 }
 
 class PickedFile {

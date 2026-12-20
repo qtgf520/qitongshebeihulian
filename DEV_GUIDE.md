@@ -586,3 +586,26 @@ UI 引擎：FlutterActivity 默认引擎 + 通道 .../native（main isolate）
 
 ## 变更记录追加
 - 2026-12-20：v1.11.0 交付。headless 后台组网引擎 + 唤醒锁语义升级 + filesDir 序列化修复 + 数据迁移。备份 `/root/backup_ws/src_20261220_060316`（改动前）、`/root/backup_ws/src_20261220_v1110_final_pre`（定稿前）与 `src_20261220_v1110_soak`（长测前）。commit 425690a / tag v1.11.0 / Release id 489786532。
+
+## 17. 端口清单互通（2026-12-20 v1.12.0 引入）
+### 17.1 端口来源与权限
+- Android 读 `/proc/net/{tcp,tcp6,udp,udp6}`：TCP 仅 state=0A（LISTEN），UDP 取 port>0（已绑定）；SELinux 允许普通 App 读，**无需 root/Shizuku/运行时权限**。
+- 归属：`uid == Process.myUid()` → own；`uid < 10000` → system；其余 `PackageManager.getPackagesForUid(uid)` 反查包名。
+- 地址归一：`0.0.0.0`/`::`/全零 IPv6 → `*`；`127.0.0.1`/`::1` 保留原值，由 `LocalPortInfo.exposed` 判定是否对外。
+- Windows 端：`netstat -ano`（TCP 仅 LISTEN，UDP 行无状态列，PID 列索引 3）；Linux 容器优先 `/proc/net`。
+### 17.2 接口契约（两端同构）
+- `GET /api/ports` → `{ok:true, count:N, ports:[{port,protocol,localAddr,uid,own,system,owner,endpoint}]}`
+- `GET /api/info` 同步带 `ports` 字段（未注入 portsOf 时为空数组，契约不缩水）。
+- UDP 发现报文带 `portCount`（只个数，不刷全量清单——避免大包被路由器分片丢包）。
+### 17.3 缓存与节流
+- 本机端口：init 首刷 + 30s 定时（`_portsTimer`）；`/api/ports` 的 `portsOf` 回调直读 `_localPorts` 缓存，不在请求线程现扫。
+- 对端端口：`MeshController.remotePorts(peer)` 10s 内复用缓存；30s 后台批量刷在线对端。
+### 17.4 Shizuku 路线为什么被否决（勿回退）
+- `dev.rikka.shizuku:api:13.1.5` aar 仅 18 个类（`rikka.shizuku.*` / `rikka.sui.*`）；`Shizuku.newProcess` private、`IShizukuService` 属服务端不在客户端包 → 反射拿不到进程名，必抛 ClassNotFoundException。
+- Shizuku 仅保留「已安装判断 + 拉起引导」两入口（`shizukuInstalled` / `openShizuku`，包名 `moe.shizuku.privileged.api`，scheme `shizuku://`），不引 maven 依赖、不加 build.gradle。
+### 17.5 验证判据
+- 真机：首页本机网络卡出现「本机端口（N）」，含本 App 的 8089 与发现端口 47777。
+- 对端：点在线设备整行进 `PeerDetailPage`，端口列表与对端 `/api/ports` 一致，复制/打开可用。
+- 测试：`flutter test` 50/50（含 `/api/ports` 八字段/ `/api/info` ports / `LocalPortInfo` 回环判定）。
+## 变更记录追加
+- 2026-12-20：v1.12.0 交付。端口清单互通（自动获取本机端口 + 对端可看/复制/打开 + 单设备详情页 + Shizuku 引导）。备份 `/root/backup_ws/backup_20261220_1054_v1120_pre/src.tar.gz`。

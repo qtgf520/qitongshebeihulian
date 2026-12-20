@@ -300,6 +300,76 @@ class RemoteDeviceInfo {
   }
 }
 
+/// 一条本机/对端的监听端口信息（v1.12.0 端口清单互通）。
+///
+/// 字段来源：Android 侧读 /proc/net/tcp + /proc/net/udp；Windows 侧读
+/// netstat 同款数据。对端通过 /api/ports 拿到的也是同一结构。
+class LocalPortInfo {
+  LocalPortInfo({
+    required this.port,
+    required this.protocol,
+    this.localAddr = '*',
+    this.uid = -1,
+    this.own = false,
+    this.system = false,
+    this.owner = '',
+    this.endpoint = '',
+  });
+
+  final int port;
+
+  /// tcp / udp
+  final String protocol;
+
+  /// 绑定地址：`*` 表示 0.0.0.0 / ::（全接口可访问），否则为具体 IP。
+  final String localAddr;
+
+  final int uid;
+
+  /// 是否本 App 自己开的端口。
+  final bool own;
+
+  /// 是否系统进程端口（uid < 10000）。
+  final bool system;
+
+  /// 归属应用包名（uid 反查，可能为空）。
+  final String owner;
+
+  /// 服务端给的 `addr:port`（无则按 localAddr/port 拼）。
+  final String endpoint;
+
+  /// 是否对外可访问（绑定 * 或非回环地址）。
+  bool get exposed => localAddr != '127.0.0.1' && localAddr != '::1';
+
+  /// 是否可当作 http 地址打开（用来在浏览器里直接跳转）。
+  String urlFor(String host) => 'http://$host:$port/';
+
+  /// 展示用归类标签。
+  String get kindLabel {
+    if (own) return '本应用';
+    if (system) return '系统';
+    if (owner.isNotEmpty) return owner;
+    return '其他应用';
+  }
+
+  factory LocalPortInfo.fromJson(Map<String, dynamic> json) {
+    final addr = (json['localAddr'] ?? '*').toString();
+    final port = int.tryParse('${json['port']}') ?? 0;
+    return LocalPortInfo(
+      port: port,
+      protocol: (json['protocol'] ?? 'tcp').toString(),
+      localAddr: addr.isEmpty ? '*' : addr,
+      uid: int.tryParse('${json['uid']}') ?? -1,
+      own: json['own'] == true,
+      system: json['system'] == true,
+      owner: (json['owner'] ?? '').toString(),
+      endpoint: (json['endpoint'] ?? '').toString().isEmpty
+          ? '$addr:$port'
+          : (json['endpoint'] ?? '').toString(),
+    );
+  }
+}
+
 /// 共享文件条目。
 class SharedFile {
   SharedFile({

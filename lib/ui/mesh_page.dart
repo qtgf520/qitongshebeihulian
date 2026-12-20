@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../core/mesh_controller.dart';
 import '../core/models.dart';
 import '../core/theme.dart';
+import 'peer_detail_page.dart';
 import 'widgets.dart';
 
 /// 组网页：本机信息、在线设备、WiFi Direct、手动添加。
@@ -205,7 +206,154 @@ class _MeshPageState extends State<MeshPage> {
               style: const TextStyle(fontSize: 12, color: QtColors.textMuted),
             ),
           ],
+          const SizedBox(height: 16),
+          _localPortsSection(),
         ],
+      ),
+    );
+  }
+
+  /// 本机端口清单区（v1.12.0）。
+  ///
+  /// 自动列本机所有监听端口（/proc/net/tcp+udp），每项可点复制 ip:port、
+  /// 可浏览器直接打开；对端设备详情页靠 /api/ports 拿同一份清单。
+  Widget _localPortsSection() {
+    final ports = c.localPorts;
+    final exposed = ports.where((e) => e.exposed).toList(growable: false);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Icon(Icons.swap_vert, size: 16, color: QtColors.cyan),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                '本机端口（${ports.length}）'
+                '${exposed.isEmpty ? '' : ' · 对外 ${exposed.length}'}',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            GestureDetector(
+              onTap: () async {
+                await c.refreshLocalPorts();
+                await _toast('已刷新本机端口');
+              },
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.refresh, size: 13, color: QtColors.cyan),
+                    SizedBox(width: 3),
+                    Text('刷新',
+                        style: TextStyle(fontSize: 11.5, color: QtColors.cyan)),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '自动从系统读取；对端设备在「设备详情」里能看同一份清单、复制或直接打开',
+          style: const TextStyle(fontSize: 11, color: QtColors.textMuted),
+        ),
+        const SizedBox(height: 8),
+        if (ports.isEmpty)
+          const Text(
+            '暂未读取到监听端口（首次加载可能稍缓）',
+            style: TextStyle(fontSize: 12, color: QtColors.textMuted),
+          )
+        else ...ports.map((p) => _portRow(p)),
+      ],
+    );
+  }
+
+  /// 单行本机端口：协议标签 + 端口 + 地址 + 归属 + 复制/打开。
+  Widget _portRow(LocalPortInfo p) {
+    final host = c.ips.isEmpty ? '' : c.ips.first.address;
+    final ep = host.isEmpty ? p.endpoint : '$host:${p.port}';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: InkWell(
+        onTap: () async {
+          await Clipboard.setData(ClipboardData(text: ep));
+          await _toast('已复制 $ep');
+        },
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: QtColors.surfaceAlt,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: p.protocol == 'udp'
+                      ? QtColors.warning.withValues(alpha: 0.18)
+                      : QtColors.cyan.withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  p.protocol.toUpperCase(),
+                  style: TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    color: p.protocol == 'udp' ? QtColors.warning : QtColors.cyan,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  ep,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.w600,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  p.kindLabel,
+                  style: const TextStyle(fontSize: 10, color: QtColors.textMuted),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                iconSize: 14,
+                padding: const EdgeInsets.all(4),
+                constraints: const BoxConstraints(),
+                icon: const Icon(Icons.copy, color: QtColors.textMuted),
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: ep));
+                  await _toast('已复制 $ep');
+                },
+              ),
+              IconButton(
+                iconSize: 14,
+                padding: const EdgeInsets.all(4),
+                constraints: const BoxConstraints(),
+                icon: const Icon(Icons.open_in_new, color: QtColors.cyan),
+                onPressed: () async {
+                  final url = p.urlFor(host.isEmpty ? '127.0.0.1' : host);
+                  await c.native.openUrl(url);
+                },
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -658,6 +806,10 @@ class _MeshPageState extends State<MeshPage> {
     final policy = c.sharePolicyOf(p.id);
     final pending = c.shareRequests.containsKey(p.id);
     return ListTile(
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => PeerDetailPage(peer: p)),
+      ),
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       leading: Stack(
         alignment: Alignment.bottomRight,
@@ -1082,6 +1234,11 @@ class _MeshPageState extends State<MeshPage> {
               ),
               const SizedBox(height: 14),
               ListTile(
+                leading: const Icon(Icons.info_outline, color: QtColors.cyan),
+                title: const Text('查看设备详情与端口'),
+                onTap: () => Navigator.pop(ctx, 'detail'),
+              ),
+              ListTile(
                 leading: const Icon(Icons.folder_open, color: QtColors.cyan),
                 title: const Text('浏览对方共享文件'),
                 onTap: () => Navigator.pop(ctx, 'files'),
@@ -1108,6 +1265,12 @@ class _MeshPageState extends State<MeshPage> {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case 'detail':
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => PeerDetailPage(peer: p)),
+        );
+        break;
       case 'files':
         Navigator.push(
           context,

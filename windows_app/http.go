@@ -27,6 +27,8 @@ type InfoReply struct {
 	Uptime   int64    `json:"uptime"`
 	Model    string   `json:"model"`
 	MeshIP   string   `json:"meshIp"`
+	// Ports 是本机监听端口摘要（v1.12.0），与 /api/ports 同一份数据。
+	Ports []PortInfo `json:"ports"`
 }
 
 var bootAt = time.Now()
@@ -168,6 +170,8 @@ func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 		h.share(w, r)
 	case "/api/peers":
 		h.peers(w)
+	case "/api/ports":
+		h.ports(w)
 	default:
 		h.writeJSON(w, map[string]any{"ok": false, "error": "not found"}, 404)
 	}
@@ -189,6 +193,22 @@ func (h *HTTPServer) info(w http.ResponseWriter) {
 		Uptime:   int64(time.Since(bootAt).Seconds()),
 		Model:    platformModel(),
 		MeshIP:   h.st.ID.MeshIP,
+		Ports:    localPorts(),
+	}, 200)
+}
+
+// ports 本机端口清单（v1.12.0，与 Android 端 /api/ports 同契约）。
+//
+// GET 返回 {ok, count, ports:[PortInfo...]}。
+func (h *HTTPServer) ports(w http.ResponseWriter) {
+	list := localPorts()
+	if list == nil {
+		list = []PortInfo{}
+	}
+	h.writeJSON(w, map[string]any{
+		"ok":    true,
+		"count": len(list),
+		"ports": list,
 	}, 200)
 }
 

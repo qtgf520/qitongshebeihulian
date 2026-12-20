@@ -27,6 +27,7 @@ class QtHttpServer {
     this.onThrottleSet,
     this.onScanNow,
     this.onOpenShared,
+    this.portsOf,
   });
 
   static const protocolRev = 1;
@@ -63,6 +64,12 @@ class QtHttpServer {
 
   /// 打开共享目录（控制台「打开」按钮；Android 端为拉起文件管理器）。
   final Future<bool> Function()? onOpenShared;
+
+  /// 本机监听端口清单（v1.12.0）：供 `/api/ports` 与 `/api/info` 对外暴露。
+  ///
+  /// 用回调而不是直接持有控制器，是为了让 http_server 保持无状态、
+  /// 不依赖 Flutter 层的任何类型；回调缺失时按空表返回，契约不缩水。
+  final List<LocalPortInfo> Function()? portsOf;
 
   final String version;
 
@@ -155,6 +162,8 @@ class QtHttpServer {
           return await _share(req);
         case '/api/peers':
           return await _peers(req);
+        case '/api/ports':
+          return await _ports(req);
         default:
           return await _json(req, {'ok': false, 'error': 'not found'}, 404);
       }
@@ -214,6 +223,39 @@ class QtHttpServer {
       'uptime': _uptimeSeconds(),
       'model': id.model,
       'meshIp': id.meshIp,
+      // v1.12.0：对端只需一次 /api/info 就能看到本机端口摘要，
+      // 不用再额外拉一次 /api/ports；完整清单仍走 /api/ports。
+      'ports': _portsPayload(),
+    });
+  }
+
+  /// 组装端口清单响应体：对端拿到的每个条目都是同一套八字段。
+  List<Map<String, dynamic>> _portsPayload() {
+    final list = portsOf?.call() ?? const <LocalPortInfo>[];
+    return list
+        .map((p) => <String, dynamic>{
+              'port': p.port,
+              'protocol': p.protocol,
+              'localAddr': p.localAddr,
+              'uid': p.uid,
+              'own': p.own,
+              'system': p.system,
+              'owner': p.owner,
+              'endpoint': p.endpoint,
+            })
+        .toList(growable: false);
+  }
+
+  /// 本机端口清单（v1.12.0）。
+  ///
+  /// GET 返回 `{ok, count, ports:[...]}`；只船出监听中的 TCP 与已绑定的 UDP，
+  /// 不区分回环与对外（调用方用 localAddr 自行判断，`*` = 全接口）。
+  Future<void> _ports(HttpRequest req) {
+    final ports = _portsPayload();
+    return _json(req, {
+      'ok': true,
+      'count': ports.length,
+      'ports': ports,
     });
   }
 

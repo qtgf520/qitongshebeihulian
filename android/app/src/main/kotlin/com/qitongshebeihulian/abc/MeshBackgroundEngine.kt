@@ -231,6 +231,28 @@ class MeshBackgroundEngine(private val ctx: Context) {
                             MeshForegroundService.updateText(ctx, text)
                             result.success(true)
                         }
+                        // ---- v1.12.0：端口清单（后台引擎同样提供 /api/ports）----
+                        "localPorts" -> {
+                            try {
+                                val list = LocalPorts.readLocalPorts(ctx)
+                                result.success(list.map { m ->
+                                    mapOf(
+                                        "port" to m.port,
+                                        "protocol" to m.protocol,
+                                        "localAddr" to m.localAddr,
+                                        "uid" to m.uid,
+                                        "own" to m.own,
+                                        "system" to m.system,
+                                        "owner" to m.owner,
+                                        "endpoint" to (m.localAddr + ":" + m.port),
+                                    )
+                                })
+                            } catch (_: Throwable) {
+                                result.success(emptyList<Map<String, Any?>>())
+                            }
+                        }
+                        "shizukuInstalled" -> result.success(LocalPorts.shizukuInstalled(ctx))
+                        "openShizuku" -> result.success(false)
                         "startForegroundService" -> {
                             MeshForegroundService.start(ctx)
                             result.success(true)

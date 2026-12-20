@@ -354,6 +354,32 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                    // ------------------------------ v1.12.0：端口清单互通
+                    "localPorts" -> {
+                        io.execute {
+                            try {
+                                val list = LocalPorts.readLocalPorts(applicationContext)
+                                main.post {
+                                    result.success(list.map { m ->
+                                        mapOf(
+                                            "port" to m.port,
+                                            "protocol" to m.protocol,
+                                            "localAddr" to m.localAddr,
+                                            "uid" to m.uid,
+                                            "own" to m.own,
+                                            "system" to m.system,
+                                            "owner" to m.owner,
+                                            "endpoint" to (m.localAddr + ":" + m.port),
+                                        )
+                                    })
+                                }
+                            } catch (_: Throwable) {
+                                main.post { result.success(emptyList<Map<String, Any?>>()) }
+                            }
+                        }
+                    }
+                    "shizukuInstalled" -> result.success(LocalPorts.shizukuInstalled(applicationContext))
+                    "openShizuku" -> result.success(LocalPorts.openShizuku(this))
                     else -> result.notImplemented()
                 }
             }

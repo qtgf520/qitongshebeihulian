@@ -21,6 +21,7 @@ class DiscoveryService {
     required this.identityOf,
     required this.ipListOf,
     required this.onPeer,
+    this.portCountOf,
   });
 
   static const magic = 'qtlink';
@@ -29,6 +30,13 @@ class DiscoveryService {
   final LocalIdentity Function() identityOf;
   final List<NetAddr> Function() ipListOf;
   final PeerSeen onPeer;
+
+  /// 本机监听端口数量（v1.12.0）：广播里只带个数不带清单。
+  ///
+  /// 为什么只带个数：UDP 广播包要小而快，几十个端口的完整 JSON 会把包
+  /// 撑到 4KB 级、在部分路由器上被分片丢包；对端需要完整清单时走
+  /// `/api/ports` 一次拉全（详情页按需拉取）。
+  final int Function()? portCountOf;
 
   RawDatagramSocket? _socket;
   Timer? _beaconTimer;
@@ -89,6 +97,7 @@ class DiscoveryService {
       'platform': Platform.operatingSystem,
       'model': id.model,
       'meshIp': id.meshIp,
+      'portCount': portCountOf?.call() ?? 0,
     });
     final bytes = utf8.encode(payload);
     final targets = <String>{'255.255.255.255'};
@@ -149,6 +158,7 @@ class DiscoveryService {
       'platform': Platform.operatingSystem,
       'model': id.model,
       'meshIp': id.meshIp,
+      'portCount': portCountOf?.call() ?? 0,
       'probe': true,
     }));
 

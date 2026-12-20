@@ -1,6 +1,33 @@
 # 更新记录
 本文件记录每个对外版本的功能变化。版本号遵循 `主.次.修` 语义化版本。
 ---
+## v1.12.0 — 2026-12-20  本机端口清单互通 + 单设备详情页 + Shizuku 引导
+### 一、自动获取本机所有监听端口
+- 新增原生对象 `LocalPorts`（Kotlin，174 行）：解析 `/proc/net/tcp|tcp6|udp|udp6`，TCP 只取 LISTEN（state=0A）、UDP 取已绑定端口；去重 + 按 (protocol, port) 排序。
+- **零权限、全机型**：Android 的 SELinux `proc_net` 域允许普通 App 读取 `/proc/net/*`（真机实测 `-r--r--r--`），无需 root / Shizuku / 任何运行时权限。
+- 归属识别：`uid == Process.myUid()` 识为本应用；`uid < 10000` 标系统；其余用 `PackageManager.getPackagesForUid(uid)` 反查包名。
+- 地址归一：`0.0.0.0`/`::`/全零 IPv6 统一为 `*`（全接口对外），回环地址保留原值（UI 用 `exposed` 判断是否对外）。
+### 二、对端能看 / 能复制 / 能直接打开
+- 新增 `GET /api/ports`，返回 `{ok, count, ports:[...]}`；`/api/info` 同步带上 `ports` 字段（一次探活就能看到摘要）。
+- 条目八字段（两端同构）：`port / protocol / localAddr / uid / own / system / owner / endpoint`。
+- Dart 模型 `LocalPortInfo`：带 `exposed` / `urlFor(host)` / `kindLabel` 三个便捷 getter。
+- Windows 端同构：`windows_app/ports.go`（`netstat -ano` + Linux `/proc/net/*` 双路），`http.go` 同增 `/api/ports` 与 info.ports。
+### 三、UI：本机端口区 + 单设备详情页
+- 首页「本机网络」卡内新增「本机端口」区：逐一列出 `ip:port`，单项可点击复制、一键浏览器打开（`openUrl`），带刷新。
+- 新增 `PeerDetailPage`：点任意在线设备（整行）即进入——上方对端信息（平台/机型/链路/组网IP/时延/文件数）+ 下方对端端口清单（每项可复制、可浏览器打开）。
+- 设备操作菜单新增「查看设备详情与端口」入口；长按仍可快速复制 `ip:port`。
+- 端口缓存：本机 30s 定时刷新；对端拉取 10s 内复用缓存、30s 后台批量刷新，不重复苛打对端。
+- UDP 发现报文附 `portCount`（只带个数不带清单，避免广播包过大丢包），对端需要清单走 `/api/ports`。
+### 四、Shizuku / adb 引导入口
+- 新增 `shizukuInstalled()`（查包 `moe.shizuku.privileged.api`）与 `openShizuku()`（`shizuku://` scheme 拉起，失败则 `setPackage` 回退）。
+- **刻意不走 Shizuku 反射拿端口归属**：反编译 `dev.rikka.shizuku:api:13.1.5` 的 aar 确认仅 18 个类，`Shizuku.newProcess` 为 private、`IShizukuService` 属服务端不在客户端包里 → 反射必抛 ClassNotFoundException。端口归属一律走 UID 反查（零权限就能拿全，无三方依赖）。
+### 五、验收
+- `flutter analyze` 32 条全 info，零 error 零 warning
+- `flutter test` 50/50 全绿（新增 3 条：`/api/ports` 八字段契齐、`/api/info` 带 ports、`LocalPortInfo` 回环与兜底判定）
+- `go vet ./...` 通过，`GOOS=windows GOARCH=amd64` 交叉编译成功
+- Android：`flutter build apk --release --target-platform android-arm64` 成功
+- 三重验证：libapp.so 快照串 `arm64 android compressed-pointers` ✅ / aapt2 `versionName=1.12.0 versionCode=14` ✅ / apksigner SHA-1 `98a40dd4…` 一致 ✅
+---
 ## v1.11.0 — 2026-12-20  后台常在线 + 自启能组网 + 数据迁回私有目录
 ### 一、后台不显示在线（两个根因）
 - **唤醒锁语义升级**：`needWakeLock` 从 `wakeLockEnabled || shareLockRequired` 改为 `running || wakeLockEnabled || shareLockRequired`。前台服务在跑就默认持 `PARTIAL_WAKE_LOCK`，黑屏不再进 Doze 停摆定时器；12h 安全上限前由 `wakeRenewRunnable` 自动续期。

@@ -60,6 +60,23 @@ void main() {
       },
       filePathOf: (n) => File('${tmpA.path}/shared/${LocalStore.sanitizeName(n)}'),
       onIncomingFile: (n, s) {},
+      portsOf: () => [
+        LocalPortInfo(
+          port: 8089,
+          protocol: 'tcp',
+          localAddr: '*',
+          own: true,
+          endpoint: '*:8089',
+        ),
+        LocalPortInfo(
+          port: 5353,
+          protocol: 'udp',
+          localAddr: '192.168.1.10',
+          uid: 1000,
+          owner: 'com.example.mdns',
+          endpoint: '192.168.1.10:5353',
+        ),
+      ],
     );
 
     srvB = QtHttpServer(
@@ -683,5 +700,63 @@ void main() {
       client.close(force: true);
       await srv.stop();
     }
+  });
+  test('/api/ports 返回本机监听端口清单（八字段契齐）', () async {
+    final j = await getJson('http://127.0.0.1:${srvA.port}/api/ports');
+    expect(j['ok'], isTrue);
+    expect(j['count'], 2);
+    final ports = (j['ports'] as List<dynamic>);
+    expect(ports.length, 2);
+    final first = ports.first as Map<String, dynamic>;
+    expect(first['port'], 8089);
+    expect(first['protocol'], 'tcp');
+    expect(first['localAddr'], '*');
+    expect(first['own'], isTrue);
+    expect(first['system'], isFalse);
+    expect(first['owner'], '');
+    expect(first['endpoint'], '*:8089');
+    expect(first['uid'], -1);
+    final second = ports[1] as Map<String, dynamic>;
+    expect(second['protocol'], 'udp');
+    expect(second['uid'], 1000);
+    expect(second['owner'], 'com.example.mdns');
+    // 模型层反解：LocalPortInfo.fromJson 要能直接吃这个 JSON
+    final info = LocalPortInfo.fromJson(second);
+    expect(info.port, 5353);
+    expect(info.protocol, 'udp');
+    expect(info.owner, 'com.example.mdns');
+    expect(info.exposed, isTrue);
+    expect(info.kindLabel, 'com.example.mdns');
+    expect(info.urlFor('192.168.1.10'), 'http://192.168.1.10:5353/');
+  });
+
+  test('/api/info 带 ports 字段（未注入 portsOf 时为空表，契约不缩水）', () async {
+    final jA = await getJson('http://127.0.0.1:${srvA.port}/api/info');
+    expect(jA['ports'], isA<List<dynamic>>());
+    expect((jA['ports'] as List<dynamic>).length, 2);
+    final jB = await getJson('http://127.0.0.1:${srvB.port}/api/info');
+    expect(jB['ports'], isA<List<dynamic>>());
+    expect((jB['ports'] as List<dynamic>).length, 0);
+  });
+
+  test('LocalPortInfo 回环地址判定为不对外，未知归属兜底为「其他应用」', () {
+    final loop = LocalPortInfo(
+      port: 9000,
+      protocol: 'tcp',
+      localAddr: '127.0.0.1',
+      endpoint: '127.0.0.1:9000',
+    );
+    expect(loop.exposed, isFalse);
+    expect(loop.kindLabel, '其他应用');
+    final sys = LocalPortInfo(port: 53, protocol: 'udp', system: true);
+    expect(sys.kindLabel, '系统');
+    final own = LocalPortInfo(port: 8089, protocol: 'tcp', own: true);
+    expect(own.kindLabel, '本应用');
+    // 空字段容错：fromJson 不得抛错，endpoint 自动拼
+    final j = LocalPortInfo.fromJson(<String, dynamic>{'port': '1234'});
+    expect(j.port, 1234);
+    expect(j.protocol, 'tcp');
+    expect(j.localAddr, '*');
+    expect(j.endpoint, '*:1234');
   });
 }
