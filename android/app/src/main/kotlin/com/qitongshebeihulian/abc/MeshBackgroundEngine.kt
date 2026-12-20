@@ -67,6 +67,29 @@ class MeshBackgroundEngine(private val ctx: Context) {
     private fun reply(result: MethodChannel.Result, value: Any?) {
         mainHandler.post { try { result.success(value) } catch (_: Throwable) {} }
     }
+    /**
+     * v1.13.0：端口采集可能走 Shizuku（最长 8s 超时），绝不能在主线程跑。
+     * 单线程守护池：串行化采集，避免多次刷新叠加多次 binder 往返。
+     */
+    private val ioExec: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "qt-bg-io").apply { isDaemon = true }
+        }
+
+    /** v1.13.0：PortInfo → 八字段 Map（与 UI 引擎同契约）。 */
+    private fun portsToMaps(list: List<LocalPorts.PortInfo>): List<Map<String, Any?>> =
+        list.map { m ->
+            mapOf(
+                "port" to m.port,
+                "protocol" to m.protocol,
+                "localAddr" to m.localAddr,
+                "uid" to m.uid,
+                "own" to m.own,
+                "system" to m.system,
+                "owner" to m.owner,
+                "endpoint" to (m.localAddr + ":" + m.port),
+            )
+        }
 
     @Volatile
     var started = false
@@ -232,25 +255,46 @@ class MeshBackgroundEngine(private val ctx: Context) {
                             result.success(true)
                         }
                         // ---- v1.12.0：端口清单（后台引擎同样提供 /api/ports）----
-                        "localPorts" -> {
+                        // v1.13.0：采集可能走 Shizuku（最多 8s 超时），必须放后台线程，
+                        // 不能在主线程同步跑，否则后台引擎的 channel 回调会卡住。
+                        "localPorts" -> ioExec.execute {
                             try {
                                 val list = LocalPorts.readLocalPorts(ctx)
-                                result.success(list.map { m ->
-                                    mapOf(
-                                        "port" to m.port,
-                                        "protocol" to m.protocol,
-                                        "localAddr" to m.localAddr,
-                                        "uid" to m.uid,
-                                        "own" to m.own,
-                                        "system" to m.system,
-                                        "owner" to m.owner,
-                                        "endpoint" to (m.localAddr + ":" + m.port),
-                                    )
-                                })
+                                reply(result, portsToMaps(list))
                             } catch (_: Throwable) {
-                                result.success(emptyList<Map<String, Any?>>())
+                                reply(result, emptyList<Map<String, Any?>>())
                             }
                         }
+                        // v1.13.0：带来源的端口快照（后台引擎与 UI 引擎同契约）
+                        "localPortsSnapshot" -> ioExec.execute {
+                            try {
+                                val snap = LocalPorts.read(ctx)
+                                reply(
+                                    result,
+                                    mapOf(
+                                        "source" to snap.source,
+                                        "ports" to portsToMaps(snap.ports),
+                                    )
+                                )
+                            } catch (_: Throwable) {
+                                reply(
+                                    result,
+                                    mapOf(
+                                        "source" to "none",
+                                        "ports" to emptyList<Map<String, Any?>>(),
+                                    )
+                                )
+                            }
+                        }
+                        "shizukuStatus" -> ioExec.execute {
+                            try {
+                                reply(result, ShizukuBridge.status(ctx).toMap())
+                            } catch (_: Throwable) {
+                                reply(result, null)
+                            }
+                        }
+                        // 后台引擎没有界面，授权弹框只能在前台弹 → 恒返回 false
+                        "requestShizukuPermission" -> reply(result, false)
                         "shizukuInstalled" -> result.success(LocalPorts.shizukuInstalled(ctx))
                         "openShizuku" -> result.success(false)
                         "startForegroundService" -> {

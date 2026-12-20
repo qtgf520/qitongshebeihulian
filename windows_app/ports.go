@@ -34,6 +34,18 @@ type PortInfo struct {
 //
 // 任何一条路失败都返回空表而不是报错——端口清单是增强能力，
 // 不能因为它把 /api/info 之类的主链路带崩。
+// localPortsWithSource 取端口清单并回报来源（v1.13.0）。
+//
+// 为什么带来源：Android 端新加了 source 字段（direct / shizuku / own / none），
+// 桌面端也用同一套契约，对端（手机）才能用同一份 UI 逻辑判断「这是不是全量」。
+// 这里 desktop 端两种取法都等价于系统全量，统一报 "desktop"；都没有报 "none"。
+func localPortsWithSource() ([]PortInfo, string) {
+	list := localPorts()
+	if len(list) == 0 {
+		return list, "none"
+	}
+	return list, "desktop"
+}
 func localPorts() []PortInfo {
 	var raw []PortInfo
 	if runtime.GOOS == "linux" {

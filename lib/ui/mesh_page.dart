@@ -213,13 +213,19 @@ class _MeshPageState extends State<MeshPage> {
     );
   }
 
-  /// 本机端口清单区（v1.12.0）。
+  /// 本机端口清单区（v1.12.0 / v1.13.0）。
   ///
   /// 自动列本机所有监听端口（/proc/net/tcp+udp），每项可点复制 ip:port、
   /// 可浏览器直接打开；对端设备详情页靠 /api/ports 拿同一份清单。
+  ///
+  /// v1.13.0：Android 10+ SELinux 拒绝普通 App 读 /proc/net，
+  /// 所以这里必须展示「来源」，拿不到全量时给 Shizuku 授权引导，
+  /// 否则用户只会看到几个自己 App 的端口、以为功能坏了。
   Widget _localPortsSection() {
     final ports = c.localPorts;
     final exposed = ports.where((e) => e.exposed).toList(growable: false);
+    final full = c.portsFull;
+    final srcLabel = c.portsSourceLabel;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -257,19 +263,106 @@ class _MeshPageState extends State<MeshPage> {
             ),
           ],
         ),
-        const SizedBox(height: 4),
+const SizedBox(height: 4),
         Text(
-          '自动从系统读取；对端设备在「设备详情」里能看同一份清单、复制或直接打开',
+          full
+              ? '来源：$srcLabel · 对端设备在「设备详情」里能看同一份清单、复制或直接打开'
+              : '来源：$srcLabel',
           style: const TextStyle(fontSize: 11, color: QtColors.textMuted),
         ),
+        // 未拿到全量系统端口表时的引导（v1.13.0）：
+        // Android 10+ 普通 App 读不到 /proc/net（SELinux 拒绝 untrusted_app），
+        // 必须经 Shizuku 以 shell 身份读，所以这里给一键授权入口。
+        if (!full) ..._shizukuHint(),
         const SizedBox(height: 8),
         if (ports.isEmpty)
-          const Text(
-            '暂未读取到监听端口（首次加载可能稍缓）',
-            style: TextStyle(fontSize: 12, color: QtColors.textMuted),
+          Text(
+            full
+                ? '系统端口表里没有监听中的 TCP / UDP 端口'
+                : '暂未取到端口，且本应用当前没有监听中的服务端口',
+            style: const TextStyle(fontSize: 12, color: QtColors.textMuted),
           )
         else ...ports.map((p) => _portRow(p)),
       ],
+    );
+  }
+
+  /// Shizuku 引导区（v1.13.0）：按「未装 / 未授权 / 服务未启动」给不同按钮。
+  List<Widget> _shizukuHint() {
+    final st = c.shizukuState;
+    final installed = c.shizukuInstalledNow;
+    final binderAlive = st['binderAlive'] == true;
+    final permission = st['permission'];
+    // permission: 0=已授权 1=未授权 2=binder 不在
+    final denied = permission == 1;
+    String msg;
+    Widget action;
+    if (!installed) {
+      msg = '看不到全机端口：Android 10+ 需要 Shizuku 授权才能读系统端口表。本机还没装 Shizuku。';
+      action = _hintButton('去安装 Shizuku', () => c.openShizuku());
+    } else if (!binderAlive) {
+      msg = 'Shizuku 已安装但服务未运行，先在 Shizuku App 里启动服务（开启无线调试或 ADB）。';
+      action = _hintButton('打开 Shizuku', () => c.openShizuku());
+    } else if (denied) {
+      msg = 'Shizuku 已就绪，授权后就能看到本机全部监听端口。';
+      action = _hintButton('授权 Shizuku', () async {
+        final ok = await c.requestShizukuPermission();
+        await _toast(ok ? '已请求授权，授权后端口会自动刷新' : '未能弹出授权框，请检查 Shizuku',
+            error: !ok);
+      });
+    } else {
+      msg = '当前只列出本应用自己的服务端口（系统端口表未取到）。';
+      action = _hintButton('重新读取', () async {
+        await c.refreshShizukuStatus();
+        await c.refreshLocalPorts();
+        await _toast('已重新读取');
+      });
+    }
+    return [
+      const SizedBox(height: 6),
+      Container(
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+        decoration: BoxDecoration(
+          color: QtColors.warning.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            const Icon(Icons.info_outline, size: 14, color: QtColors.warning),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                msg,
+                style: const TextStyle(fontSize: 11.5, color: QtColors.textMuted),
+              ),
+            ),
+            const SizedBox(width: 6),
+            action,
+          ],
+        ),
+      ),
+    ];
+  }
+
+  Widget _hintButton(String label, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: QtColors.cyan.withValues(alpha: 0.16),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Text(
+          label,
+          style: const TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+            color: QtColors.cyan,
+          ),
+        ),
+      ),
     );
   }
 

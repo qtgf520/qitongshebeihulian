@@ -1,7 +1,83 @@
 # 更新记录
 本文件记录每个对外版本的功能变化。版本号遵循 `主.次.修` 语义化版本。
 ---
+## v1.13.0 — 2026-12-20  端口清单改为 Shizuku 授权读取 + 来源标注（修 v1.12.0 空表）
+
+### 一、v1.12.0 的空表是必然的：SELinux 直接拒绝
+真机（vivo V2171A / Android 15 / Enforcing）logcat 实锤，每 30 秒一组重复：
+```
+avc: denied { read } for name="tcp" dev="proc"
+     scontext=u:r:untrusted_app:s0:c222,c257,c512,c768
+     tcontext=u:object_r:proc_net_tcp_udp:s0 tclass=file permissive=0
+     app=com.qitongshebeihulian.abc
+```
+tcp / tcp6 / udp / udp6 四张表**全部被拒**。v1.12.0 文档里「SELinux 的 proc_net 域允许普通 App 读」这个前提是错的，
+所以 `LocalPorts.read()` 恒返回空列表，`/api/ports` 恒为 `{"ok":true,"count":0,"ports":[]}`，首页也只有一句「暂未读取到监听端口」。
+换路径（`/proc/<pid>/net/tcp`）同样上下文、同样被拒，绕不过去。而 shell(uid 2000) 身份可读（实测 8 条 LISTEN，含 `*:8089`），所以走 Shizuku。
+
+### 二、新增 Shizuku 数据源（直读 → Shizuku → 降级 三级）
+- 新增 `ShizukuBridge.kt`（Kotlin）：`pingBinder()` → `checkSelfPermission()`（0 已授权 / -1 未授权）→ 未授权时 `requestPermission(10031)` 弹授权框；
+  授权后 `IShizukuService.Stub.asInterface(Shizuku.getBinder()).newProcess(["sh","-c",script],null,null)` 以 shell 身份执行。
+  单线程守护池执行、8 秒超时、超时 `destroy()` 远端进程，任何异常返回 null，绝不把异常抛给上层。
+- `android/app/build.gradle.kts` 引 `dev.rikka.shizuku:api:13.1.5` 与 `provider:13.1.5`；
+  `AndroidManifest.xml` 注册 `rikka.shizuku.ShizukuProvider`（`authorities=${applicationId}.shizuku`，`INTERACT_ACROSS_USERS_FULL`）。
+- `LocalPorts.read(ctx)` 改为返回 `Snapshot(ports, source)` 三分支：
+  1. 直读四张表非空 → `source="direct"`（Android 9 及以下仍然走得通，零依赖零开销）；
+  2. 否则经 Shizuku 一条 `sh -c` 把四张表拉回（`@@@` 分段，只一次 binder 往返）→ `source="shizuku"`；
+  3. 都不通 → `source="none"`，交给 Dart 侧降级。
+- 采集一律放后台线程：`MeshBackgroundEngine` 新增单线程守护池 `ioExec`，`MainActivity` 侧同样走 io 线程
+  （Shizuku 最长 8 秒，绝不能在主线程同步跑，否则卡主线程 / ANR）。
+
+### 三、降级不再「一片空白」：列出本 App 自己的服务端口
+- `source != direct/shizuku` 时，Dart 侧 `_ownServicePorts()` 列出确凿在听的端口：组网 HTTP 服务、网络共享代理、
+  运行中的端口转发、中继本地端口、UDP 设备发现；`source` 记 `own`（有政策）或 `none`（连这也没有）。
+- 空态文案随之改写：全量时是「系统端口表里没有监听中的 TCP / UDP 端口」，降级时是「暂未取到端口，且本应用当前没有监听中的服务端口」——
+  不再让用户对着空列表猜功能是不是坏了。
+
+### 四、来源上接口：对端能分清「全量」和「降级」
+- `GET /api/ports` 增 `source` 与 `full`：`{ok, count, source, full, ports:[...]}`。
+- `GET /api/info` 同步增 `portsSource` 与 `portsFull`（与 `ports` 并列）。
+- 取值：`direct` / `shizuku` / `desktop` 算完整（`full:true`）；`own` / `none` / `unknown` 不算。
+- Windows 端同构：`localPortsWithSource()` + `/api/ports` 的 `source/full` + `info` 的 `portsSource/portsFull`（`desktop` 或 `none`）。
+- Dart 侧 `LocalPortsSnapshot`（`isFull` / `isNone` / `sourceLabel`）+ `MeshController.remotePortsSnapshot(peer)`；
+  老版本对端没有 `source` 字段时按「有数据即全量」兜底，不误报降级。
+
+### 五、界面：来源可见 + 授权引导
+- 首页「本机端口」区标题下加一行「来源：xxx」；未拿到全量时插一条黄色引导（按状态给不同按钮）：
+  未装 → 「去安装 Shizuku」；装了但服务没起 → 「打开 Shizuku」；未授权 → 「授权 Shizuku」；其余 → 「重新读取」。
+- 对端详情页端口卡标题由「本机端口清单」更正为「对方端口清单」，并显示来源；空态区分
+  「对方只上报了自身应用端口」与「对方未上报任何端口（也可能没授权 Shizuku）」。
+- 授权成功后自动等 800ms 再刷状态与端口（授权框是异步确认的）。
+
+### 六、顺手修掉的两个真机问题
+- **IPv6 地址解错**：`/proc/net/tcp6` 是「4 个 32 位字、每字主机字节序（小端）」，旧代码按 4 hex 一组直接拼，
+  真机解出 `0000:0000:0000:0000:FFFF:0000:0100:007F` 这种不存在的地址。改为按 4 字节分组、组内反转，
+  IPv4-mapped 直接还原成 `127.0.0.1`，其余交 `InetAddress` 做标准压缩。
+- **归属包名大片空白**：`PackageManager.getPackagesForUid()` 在 Android 11+ 被**包可见性**过滤，只能查到自己
+  （真机实测 10478 查得到，10494/10468 一律 null）。改为先查本进程、查不到再走 shell 的
+  `cmd package list packages -U`（5 分钟缓存）。修复后真机 30 条里 27 条带包名，剩下 3 条是系统 uid 1020（AID_SYSTEM，本就无包名）。
+
+### 七、踩坑记录
+- Kotlin 块注释**可以嵌套**。KDoc 里写 `/proc/net/*` 会新开一层嵌套注释，触发 `Syntax error: Unclosed comment`，
+  并连带整个 `object LocalPorts` 解析失败，报一串 `Unresolved reference 'LocalPorts'`（30+ 条连锁错误）。
+  已在文件头注释里写明「注释禁止出现斜杠＋星号」。
+- `String` 没有 `forEachLine` 扩展（只有 `File` / `BufferedReader` 版本），要写 `lineSequence().forEach {}`。
+
+### 八、验收
+- `flutter analyze` 0 error（32 条全 info）；`flutter test` 53/53 全绿（新增 3 条：`/api/ports` 来源、`/api/info` portsSource、`LocalPortsSnapshot` 语义）
+- `go vet ./...` 通过；`go test ./...` ok；`GOOS=windows GOARCH=amd64` 交叉编译成功
+- 三重验证：libapp.so 快照串 `arm64 android compressed-pointers` ✅ /
+  aapt2 `versionName=1.13.0 versionCode=15` ✅ / apksigner SHA-1 `98a40dd4…` 一致 ✅ /
+  Manifest 含 `rikka.shizuku.ShizukuProvider` + `com.qitongshebeihulian.abc.shizuku` + `moe.shizuku.client.V3_SUPPORT` ✅
+- **真机闭环**：未授权时 `/api/ports` 返回 `source=own, full=false, count=2`（8089 + 47777）；
+  点授权（`grant=0`）后 `source=shizuku, full=true, count=30`，含 `com.qtwl.gateway`(8889)、`com.ai.assistance.operit`(8094)、
+  `sh.haven.app`、`io.github.acedroidx.frp` 等真实归属，IPv4-mapped IPv6 已还原为 `127.0.0.1`。
+---
 ## v1.12.0 — 2026-12-20  本机端口清单互通 + 单设备详情页 + Shizuku 引导
+
+> ⚠️ **本节有一处事实错误，已在 v1.13.0 更正**：Android 10+ 的 SELinux 对 `untrusted_app` 域一律拒绝读
+> `/proc/net/{tcp,tcp6,udp,udp6}`，并非「零权限可读」。v1.12.0 的端口清单在真机上恒为空表，
+> v1.13.0 起改为「直读 → Shizuku 授权 → 降级」三级。下文保留原始描述以作版本追溯。
 ### 一、自动获取本机所有监听端口
 - 新增原生对象 `LocalPorts`（Kotlin，174 行）：解析 `/proc/net/tcp|tcp6|udp|udp6`，TCP 只取 LISTEN（state=0A）、UDP 取已绑定端口；去重 + 按 (protocol, port) 排序。
 - **零权限、全机型**：Android 的 SELinux `proc_net` 域允许普通 App 读取 `/proc/net/*`（真机实测 `-r--r--r--`），无需 root / Shizuku / 任何运行时权限。

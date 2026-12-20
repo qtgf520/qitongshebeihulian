@@ -77,6 +77,8 @@ void main() {
           endpoint: '192.168.1.10:5353',
         ),
       ],
+      // v1.13.0：注入来源，验证 /api/ports 与 /api/info 都会带出来。
+      portsSourceOf: () => 'shizuku',
     );
 
     srvB = QtHttpServer(
@@ -737,6 +739,54 @@ void main() {
     final jB = await getJson('http://127.0.0.1:${srvB.port}/api/info');
     expect(jB['ports'], isA<List<dynamic>>());
     expect((jB['ports'] as List<dynamic>).length, 0);
+  });
+
+  // v1.13.0：端口清单来源。为什么必须测：
+  // Android 10+ 普通 App 读不到 /proc/net（SELinux 拒 untrusted_app），
+  // 只上报自己的服务端口。没有 source 字段，对端会把降级清单误当全量。
+  test('/api/ports 返回来源与是否完整（v1.13.0）', () async {
+    final j = await getJson('http://127.0.0.1:${srvA.port}/api/ports');
+    expect(j['source'], 'shizuku');
+    expect(j['full'], isTrue);
+    // 未注入回调的 srvB：来源兜底 unknown、不全量
+    final jB = await getJson('http://127.0.0.1:${srvB.port}/api/ports');
+    expect(jB['source'], 'unknown');
+    expect(jB['full'], isFalse);
+  });
+
+  test('/api/info 同步带 portsSource / portsFull（v1.13.0）', () async {
+    final jA = await getJson('http://127.0.0.1:${srvA.port}/api/info');
+    expect(jA['portsSource'], 'shizuku');
+    expect(jA['portsFull'], isTrue);
+    final jB = await getJson('http://127.0.0.1:${srvB.port}/api/info');
+    expect(jB['portsSource'], 'unknown');
+    expect(jB['portsFull'], isFalse);
+  });
+
+  test('LocalPortsSnapshot 来源语义：direct/shizuku/desktop 为全量，own/none 为降级', () {
+    expect(const LocalPortsSnapshot(source: 'direct').isFull, isTrue);
+    expect(const LocalPortsSnapshot(source: 'shizuku').isFull, isTrue);
+    expect(const LocalPortsSnapshot(source: 'desktop').isFull, isTrue);
+    expect(const LocalPortsSnapshot(source: 'own').isFull, isFalse);
+    expect(const LocalPortsSnapshot(source: 'none').isFull, isFalse);
+    expect(const LocalPortsSnapshot(source: 'none').isNone, isTrue);
+    // 文案不能是空串（UI 直接显示），且三种来源互不相同
+    final labels = <String>{
+      const LocalPortsSnapshot(source: 'direct').sourceLabel,
+      const LocalPortsSnapshot(source: 'shizuku').sourceLabel,
+      const LocalPortsSnapshot(source: 'own').sourceLabel,
+      const LocalPortsSnapshot(source: 'none').sourceLabel,
+    };
+    expect(labels.length, 4);
+    expect(labels.every((e) => e.isNotEmpty), isTrue);
+    // fromJson 容错：无 source 字段时按 none，不抛错
+    final s = LocalPortsSnapshot.fromJson(<String, dynamic>{
+      'ports': [
+        {'port': 8089, 'protocol': 'tcp'},
+      ],
+    });
+    expect(s.source, 'none');
+    expect(s.ports.length, 1);
   });
 
   test('LocalPortInfo 回环地址判定为不对外，未知归属兜底为「其他应用」', () {

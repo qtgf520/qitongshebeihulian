@@ -438,23 +438,38 @@ class NativeBridge {
   }
 
   // ------------------------------------------------------ 本机端口清单（v1.12.0）
-
   /// 读取本机所有监听端口（TCP LISTEN + UDP 绑定）。
   ///
-  /// Android 侧走原生 `/proc/net/tcp|tcp6|udp|udp6` 零权限解析，归属应用
-  /// 用 uid 反查包名；非 Android 平台（桌面调试）走 `netstat` 兜底。
-  Future<List<LocalPortInfo>> localPorts() async {
-    if (!isAndroid) return _localPortsFromNetstat();
-    final raw = await _invoke<List<dynamic>>('localPorts');
-    if (raw == null) return const [];
-    final out = <LocalPortInfo>[];
-    for (final item in raw) {
-      if (item is Map) {
-        out.add(LocalPortInfo.fromJson(
-            item.map((k, v) => MapEntry(k.toString(), v))));
-      }
+  /// Android 侧走原生 `localPortsSnapshot`：先直读 /proc/net（Android 9- 可行），
+  /// 被 SELinux 拒（Android 10+）时经 Shizuku 授权以 shell 身份读。
+  /// 非 Android 平台（桌面调试）走 `netstat` 兜底，source 记为 desktop。
+  Future<LocalPortsSnapshot> localPortsSnapshot() async {
+    if (!isAndroid) {
+      final list = await _localPortsFromNetstat();
+      return LocalPortsSnapshot(ports: list, source: list.isEmpty ? 'none' : 'desktop');
     }
-    return out;
+    final raw = await _invoke<Map<dynamic, dynamic>>('localPortsSnapshot');
+    if (raw == null) return LocalPortsSnapshot();
+    return LocalPortsSnapshot.fromJson(raw.map((k, v) => MapEntry(k.toString(), v)));
+  }
+
+  /// 兼容旧签名（只取清单，不带来源标记）。
+  Future<List<LocalPortInfo>> localPorts() async =>
+      (await localPortsSnapshot()).ports;
+
+  /// Shizuku 当前状态（v1.13.0）：installed / binderAlive / permission / ready / version。
+  /// permission: 0 已授权 / 1 未授权 / 2 binder 不在；ready = binder 在且已授权。
+  Future<Map<String, dynamic>> shizukuStatus() async {
+    if (!isAndroid) return <String, dynamic>{};
+    final raw = await _invoke<Map<dynamic, dynamic>>('shizukuStatus');
+    if (raw == null) return <String, dynamic>{};
+    return raw.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 弹 Shizuku 授权框（需前台界面；后台引擎恒返回 false）。
+  Future<bool> requestShizukuPermission() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('requestShizukuPermission') ?? false;
   }
 
   /// 桌面兜底：解析 netstat 输出（无 netstat 时返回空表，不抛错）。

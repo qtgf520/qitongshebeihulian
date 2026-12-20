@@ -359,23 +359,53 @@ class MainActivity : FlutterActivity() {
                         io.execute {
                             try {
                                 val list = LocalPorts.readLocalPorts(applicationContext)
-                                main.post {
-                                    result.success(list.map { m ->
-                                        mapOf(
-                                            "port" to m.port,
-                                            "protocol" to m.protocol,
-                                            "localAddr" to m.localAddr,
-                                            "uid" to m.uid,
-                                            "own" to m.own,
-                                            "system" to m.system,
-                                            "owner" to m.owner,
-                                            "endpoint" to (m.localAddr + ":" + m.port),
-                                        )
-                                    })
-                                }
+                                main.post { result.success(portsToMaps(list)) }
                             } catch (_: Throwable) {
                                 main.post { result.success(emptyList<Map<String, Any?>>()) }
                             }
+                        }
+                    }
+                    // v1.13.0：带数据来源的快照（direct / shizuku / none）
+                    "localPortsSnapshot" -> {
+                        io.execute {
+                            try {
+                                val snap = LocalPorts.read(applicationContext)
+                                main.post {
+                                    result.success(
+                                        mapOf(
+                                            "source" to snap.source,
+                                            "ports" to portsToMaps(snap.ports),
+                                        )
+                                    )
+                                }
+                            } catch (_: Throwable) {
+                                main.post {
+                                    result.success(
+                                        mapOf(
+                                            "source" to "none",
+                                            "ports" to emptyList<Map<String, Any?>>(),
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    "shizukuStatus" -> {
+                        io.execute {
+                            try {
+                                val st = ShizukuBridge.status(applicationContext)
+                                main.post { result.success(st.toMap()) }
+                            } catch (_: Throwable) {
+                                main.post { result.success(null) }
+                            }
+                        }
+                    }
+                    "requestShizukuPermission" -> {
+                        // 弹框必须在主线程；失败静默返回 false
+                        try {
+                            result.success(ShizukuBridge.requestPermission())
+                        } catch (_: Throwable) {
+                            result.success(false)
                         }
                     }
                     "shizukuInstalled" -> result.success(LocalPorts.shizukuInstalled(applicationContext))
@@ -409,6 +439,21 @@ class MainActivity : FlutterActivity() {
     }
 
     // ------------------------------------------------------------ 本地目录
+
+    /** v1.13.0：LocalPorts.PortInfo → MethodChannel 可传的八字段 Map（两端同构契约）。 */
+    private fun portsToMaps(list: List<LocalPorts.PortInfo>): List<Map<String, Any?>> =
+        list.map { m ->
+            mapOf(
+                "port" to m.port,
+                "protocol" to m.protocol,
+                "localAddr" to m.localAddr,
+                "uid" to m.uid,
+                "own" to m.own,
+                "system" to m.system,
+                "owner" to m.owner,
+                "endpoint" to (m.localAddr + ":" + m.port),
+            )
+        }
 
     private fun localAddresses(result: MethodChannel.Result) {
         io.execute {

@@ -28,6 +28,7 @@ class QtHttpServer {
     this.onScanNow,
     this.onOpenShared,
     this.portsOf,
+    this.portsSourceOf,
   });
 
   static const protocolRev = 1;
@@ -70,6 +71,11 @@ class QtHttpServer {
   /// 用回调而不是直接持有控制器，是为了让 http_server 保持无状态、
   /// 不依赖 Flutter 层的任何类型；回调缺失时按空表返回，契约不缩水。
   final List<LocalPortInfo> Function()? portsOf;
+
+  /// 端口清单来源（v1.13.0）：`direct` / `shizuku` 为「全系统端口」，
+  /// `own` 为「未获 Shizuku 授权、只有本应用端口」。对端据此区分
+  /// 「对方机器上确实只有这些」和「对方还没授权所以只上报了自己」。
+  final String Function()? portsSourceOf;
 
   final String version;
 
@@ -226,7 +232,19 @@ class QtHttpServer {
       // v1.12.0：对端只需一次 /api/info 就能看到本机端口摘要，
       // 不用再额外拉一次 /api/ports；完整清单仍走 /api/ports。
       'ports': _portsPayload(),
+      // v1.13.0：清单来源。direct/shizuku 才是完整系统端口表；
+      // own 表示只列了本应用自己的服务端口（没拿到 Shizuku 授权）；
+      // none/desktop 由桌面端 netstat 产出。对端据此决定是否信任"完整"。
+      'portsSource': _portsSource(),
+      'portsFull': _portsFull(),
     });
+  }
+  /// 端口清单来源（v1.13.0）。没有注入回调时按 `unknown` 处理。
+  String _portsSource() => portsSourceOf?.call() ?? 'unknown';
+  /// 当前清单是否完整系统端口表（v1.13.0）：只有直读或 Shizuku 才算。
+  bool _portsFull() {
+    final s = _portsSource();
+    return s == 'direct' || s == 'shizuku' || s == 'desktop';
   }
 
   /// 组装端口清单响应体：对端拿到的每个条目都是同一套八字段。
@@ -255,6 +273,9 @@ class QtHttpServer {
     return _json(req, {
       'ok': true,
       'count': ports.length,
+      // v1.13.0：来源与是否完整，避免对端把降级清单误当全量。
+      'source': _portsSource(),
+      'full': _portsFull(),
       'ports': ports,
     });
   }

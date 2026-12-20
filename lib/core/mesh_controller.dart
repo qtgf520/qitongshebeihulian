@@ -133,6 +133,8 @@ class MeshController extends ChangeNotifier {
     onOpenShared: _openSharedDir,
     // 本机监听端口清单（v1.12.0）：对端经 /api/ports 或 /api/info 拿同一份。
     portsOf: () => _localPorts,
+    // v1.13.0：清单来源一并对外，对端才能区分「全量」与「降级清单」。
+    portsSourceOf: () => _portsSource,
   );
 
   late final DiscoveryService _discovery = DiscoveryService(
@@ -142,7 +144,7 @@ class MeshController extends ChangeNotifier {
     portCountOf: () => _localPorts.length,
   );
 
-  static const String appVersion = '1.12.0';
+  static const String appVersion = '1.13.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -200,28 +202,141 @@ class MeshController extends ChangeNotifier {
 
   // ------------------------------------------------- 本机端口清单（v1.12.0）
 
-  /// 本机监听端口缓存（init 与每 30s 定时器刷新）。
+/// 本机监听端口缓存（init 与每 30s 定时器刷新）。
   final List<LocalPortInfo> _localPorts = <LocalPortInfo>[];
-
+  /// 端口数据来源（v1.13.0）：direct / shizuku / own（降级：本 App 登录端口）/ none。
+  String _portsSource = 'none';
+  /// Shizuku 授权状态快照（v1.13.0）：installed / binderAlive / permission / ready。
+  Map<String, dynamic> _shizukuState = <String, dynamic>{};
   /// 对端端口缓存：peerKey → (list, fetchedAt)，10s 内不重复拉取。
   final Map<String, _PeerPorts> _peerPorts = <String, _PeerPorts>{};
-
   /// 端口刷新进行中（防并发叠打）。
   bool _portsRefreshing = false;
-
   Timer? _portsTimer;
-
   /// 当前缓存（http_server 的 portsOf 回调读它）。
   List<LocalPortInfo> get localPorts => List<LocalPortInfo>.unmodifiable(_localPorts);
+  /// 端口数据来源（v1.13.0）。
+  String get portsSource => _portsSource;
+  /// 是否拿到了「全系统端口清单」（false = 仅本 App 端口，UI 要给引导）。
+  bool get portsFull => _portsSource == 'direct' || _portsSource == 'shizuku';
+  /// Shizuku 是否「binder 在 + 已授权」，可直接读端口。
+  bool get shizukuReady => _shizukuState['ready'] == true;
+  /// Shizuku 是否已安装。
+  bool get shizukuInstalledNow => _shizukuState['installed'] == true;
+  /// Shizuku 状态快照（只读）。
+  Map<String, dynamic> get shizukuState =>
+      Map<String, dynamic>.unmodifiable(_shizukuState);
+  /// 来源的人类可读说明（给 UI 直接显示）。
+  String get portsSourceLabel {
+    switch (_portsSource) {
+      case 'direct':
+        return '系统端口表（直读）';
+      case 'shizuku':
+        return '系统端口表（Shizuku）';
+      case 'own':
+        return '仅本应用端口（未获 Shizuku 授权）';
+      case 'desktop':
+        return '系统端口表（netstat）';
+      default:
+        return '未取到端口表';
+    }
+  }
+
+  /// 刷新 Shizuku 状态（init 与授权后调用）。
+  Future<void> refreshShizukuStatus() async {
+    try {
+      _shizukuState = await _native.shizukuStatus();
+    } catch (_) {
+      _shizukuState = <String, dynamic>{};
+    }
+    _notify();
+  }
+
+  /// 拉起 Shizuku App（安装引导 / 启动服务引导，v1.13.0）。
+  Future<bool> openShizuku() async {
+    final ok = await _native.openShizuku();
+    if (ok) {
+      // 回到本 App 后状态可能已变，稍等再刷一次。
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      await refreshShizukuStatus();
+      await refreshLocalPorts();
+    }
+    return ok;
+  }
+
+  /// 请求 Shizuku 授权（弹管理器框）→ 授权完成后立刻刷一次端口清单。
+  Future<bool> requestShizukuPermission() async {
+    final ok = await _native.requestShizukuPermission();
+    if (!ok) return false;
+    // 授权框是异步确认的，稍等再刷状态与端口。
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    await refreshShizukuStatus();
+    await refreshLocalPorts();
+    return true;
+  }
+
+  /// 降级清单：本 App 自己开的监听端口（无需任何权限即可确定）。
+  ///
+  /// 为什么需要它：Android 10+ 未授权 Shizuku 时读不到 /proc/net，
+  /// 若只给空列表用户会以为功能坏了（v1.12.0 的 bug）。这里至少把
+  /// HTTP / 发现 / 代理 / 转发 / 中继这些确凿在听的端口列出来。
+  List<LocalPortInfo> _ownServicePorts() {
+    final out = <LocalPortInfo>[];
+    void addTcp(int port, String addr, String label) {
+      if (port <= 0) return;
+      out.add(LocalPortInfo(
+        port: port,
+        protocol: 'tcp',
+        localAddr: addr,
+        own: true,
+        owner: label,
+        endpoint: '$addr:$port',
+      ));
+    }
+
+    addTcp(actualHttpPort == 0 ? httpPort : actualHttpPort, '*', '组网 HTTP 服务');
+    if (_proxy.running && _proxy.port > 0) {
+      addTcp(_proxy.port, '*', '网络共享代理');
+    }
+    for (final f in store.forwards) {
+      if (f.running) addTcp(f.localPort, '*', '端口转发 ${f.target}');
+    }
+    if (_relay.running && _relay.localPort > 0) {
+      addTcp(_relay.localPort, '127.0.0.1', '中继本地端口');
+    }
+    final disc = store.identity.discoveryPort;
+    if (disc > 0) {
+      out.add(LocalPortInfo(
+        port: disc,
+        protocol: 'udp',
+        localAddr: '*',
+        own: true,
+        owner: '组网设备发现',
+        endpoint: '*:$disc',
+      ));
+    }
+    out.sort((a, b) {
+      final c = a.protocol.compareTo(b.protocol);
+      return c != 0 ? c : a.port.compareTo(b.port);
+    });
+    return out;
+  }
 
   /// 刷新本机端口清单（init 首次调用 + 定时器周期调用，手动也可）。
   Future<void> refreshLocalPorts() async {
     if (_portsRefreshing) return;
     _portsRefreshing = true;
     try {
-      _localPorts
-        ..clear()
-        ..addAll(await _native.localPorts());
+      final snap = await _native.localPortsSnapshot();
+      _localPorts.clear();
+      if (snap.isFull && snap.ports.isNotEmpty) {
+        _localPorts.addAll(snap.ports);
+        _portsSource = snap.source;
+      } else {
+        // 降级：列本 App 自己的服务端口，并明示来源，UI 据此提示去授权。
+        _localPorts.addAll(_ownServicePorts());
+        _portsSource = _localPorts.isEmpty ? 'none' : 'own';
+      }
       // 对端列表也顺带刷新一遍（仅在线且有 IP 的），
       // 保证「点设备进去看端口」时数据是热的，无需等 10s 缓存过期。
       unawaited(_refreshPeerPorts());
@@ -233,31 +348,51 @@ class MeshController extends ChangeNotifier {
 
   /// 拉某台对端的端口清单（GET 对端 /api/ports，10s 内复用缓存）。
   Future<List<LocalPortInfo>> remotePorts(Peer peer) async {
+    final snap = await remotePortsSnapshot(peer);
+    return snap.ports;
+  }
+  /// 拉对端端口清单 + 来源（v1.13.0）。
+  ///
+  /// 为什么单独给一个快照方法：对端可能只报了自己的服务端口（没拿到
+  /// Shizuku 授权），来源字段能让 UI 明说「对方只列出应用端口」，
+  /// 而不是让用户以为对方机器上只有这几个端口。
+  Future<LocalPortsSnapshot> remotePortsSnapshot(Peer peer) async {
     final key = peer.key;
     final now = DateTime.now();
     final hit = _peerPorts[key];
     if (hit != null && now.difference(hit.fetchedAt) < const Duration(seconds: 10)) {
-      return List<LocalPortInfo>.unmodifiable(hit.ports);
+      return LocalPortsSnapshot(ports: hit.ports, source: hit.source);
     }
-    if (peer.ip.isEmpty) return const <LocalPortInfo>[];
+    if (peer.ip.isEmpty) {
+      return LocalPortsSnapshot(ports: const <LocalPortInfo>[], source: 'none');
+    }
     try {
-      final data = await MiniHttp.getJsonList(
+      final map = await MiniHttp.getJson(
         'http://${peer.ip}:${peer.port}/api/ports',
-        key: 'ports',
         timeout: const Duration(seconds: 3),
       );
+      final raw = map['ports'];
       final out = <LocalPortInfo>[];
-      for (final item in data) {
-        if (item is Map) {
-          out.add(LocalPortInfo.fromJson(
-              item.map((k, v) => MapEntry(k.toString(), v))));
+      if (raw is List) {
+        for (final item in raw) {
+          if (item is Map) {
+            out.add(LocalPortInfo.fromJson(
+                item.map((k, v) => MapEntry(k.toString(), v))));
+          }
         }
       }
-      _peerPorts[key] = _PeerPorts(out, now);
-      return List<LocalPortInfo>.unmodifiable(out);
+      // 老版本对端没有 source 字段：按有数据即全量处理，避免误报降级。
+      final src = (map['source'] is String && (map['source'] as String).isNotEmpty)
+          ? map['source'] as String
+          : (out.isEmpty ? 'none' : 'direct');
+      _peerPorts[key] = _PeerPorts(out, now, src);
+      return LocalPortsSnapshot(ports: out, source: src);
     } catch (_) {
       // 拉不到不报错：保留旧缓存（若有），让 UI 展示「获取失败」而不是崩。
-      return hit?.ports ?? const <LocalPortInfo>[];
+      if (hit != null) {
+        return LocalPortsSnapshot(ports: hit.ports, source: hit.source);
+      }
+      return LocalPortsSnapshot(ports: const <LocalPortInfo>[], source: 'none');
     }
   }
 
@@ -484,8 +619,9 @@ class MeshController extends ChangeNotifier {
       // 原生 NetworkCallback 一上报，立刻重建 UDP/HTTP socket 并清僵尸 peer。
       unawaited(_bootNetworkWatch());
 
-      // 本机端口清单：首刷一次 + 每 30s 定时刷（v1.12.0）。
-      unawaited(refreshLocalPorts());
+      // 本机端口清单：先读 Shizuku 状态再首刷，之后每 30s 定时刷（v1.12.0 / v1.13.0）。
+      // 先刷状态的原因：UI 要据此显示「去授权 Shizuku」引导，别让用户对着空表。
+      unawaited(refreshShizukuStatus().then((_) => refreshLocalPorts()));
       _portsTimer = Timer.periodic(const Duration(seconds: 30), (_) {
         unawaited(refreshLocalPorts());
       });
@@ -2048,8 +2184,10 @@ class MeshController extends ChangeNotifier {
 }
 
 /// 对端端口缓存项（v1.12.0）：端口列表 + 抓取时间，供 10s/30s 节流判定。
+/// v1.13.0：加上 source（对端上报的来源），缓存命中时也要把来源带回去。
 class _PeerPorts {
-  _PeerPorts(this.ports, this.fetchedAt);
+  _PeerPorts(this.ports, this.fetchedAt, [this.source = 'none']);
   final List<LocalPortInfo> ports;
   final DateTime fetchedAt;
+  final String source;
 }

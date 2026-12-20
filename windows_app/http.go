@@ -29,6 +29,10 @@ type InfoReply struct {
 	MeshIP   string   `json:"meshIp"`
 	// Ports 是本机监听端口摘要（v1.12.0），与 /api/ports 同一份数据。
 	Ports []PortInfo `json:"ports"`
+	// PortsSource / PortsFull（v1.13.0）：与 Android 端同契约，
+	// 让对端能区分「系统全量端口表」与「降级/空表」。
+	PortsSource string `json:"portsSource"`
+	PortsFull   bool   `json:"portsFull"`
 }
 
 var bootAt = time.Now()
@@ -182,36 +186,43 @@ func (h *HTTPServer) info(w http.ResponseWriter) {
 	for _, a := range localAddrs() {
 		ips = append(ips, a.Address)
 	}
+	plist, psrc := localPortsWithSource()
+	if plist == nil {
+		plist = []PortInfo{}
+	}
 	h.writeJSON(w, InfoReply{
-		ID:       h.st.ID.ID,
-		Name:     h.st.ID.Name,
-		Port:     h.port,
-		Platform: runtime.GOOS,
-		IPs:      ips,
-		Version:  appVersion,
-		Rev:      1,
-		Uptime:   int64(time.Since(bootAt).Seconds()),
-		Model:    platformModel(),
-		MeshIP:   h.st.ID.MeshIP,
-		Ports:    localPorts(),
+		ID:          h.st.ID.ID,
+		Name:        h.st.ID.Name,
+		Port:        h.port,
+		Platform:    runtime.GOOS,
+		IPs:         ips,
+		Version:     appVersion,
+		Rev:         1,
+		Uptime:      int64(time.Since(bootAt).Seconds()),
+		Model:       platformModel(),
+		MeshIP:      h.st.ID.MeshIP,
+		Ports:       plist,
+		PortsSource: psrc,
+		PortsFull:   psrc == "desktop",
 	}, 200)
 }
 
 // ports 本机端口清单（v1.12.0，与 Android 端 /api/ports 同契约）。
 //
-// GET 返回 {ok, count, ports:[PortInfo...]}。
+// GET 返回 {ok, count, source, full, ports:[PortInfo...]}（v1.13.0 加来源）。
 func (h *HTTPServer) ports(w http.ResponseWriter) {
-	list := localPorts()
+	list, src := localPortsWithSource()
 	if list == nil {
 		list = []PortInfo{}
 	}
 	h.writeJSON(w, map[string]any{
-		"ok":    true,
-		"count": len(list),
-		"ports": list,
+		"ok":     true,
+		"count":  len(list),
+		"source": src,
+		"full":   src == "desktop",
+		"ports":  list,
 	}, 200)
 }
-
 func (h *HTTPServer) files(w http.ResponseWriter) {
 	list, err := h.st.listFiles()
 	if err != nil {

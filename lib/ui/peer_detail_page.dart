@@ -23,19 +23,21 @@ class PeerDetailPage extends StatefulWidget {
 class _PeerDetailPageState extends State<PeerDetailPage> {
   final MeshController c = MeshController.instance;
   List<LocalPortInfo> _ports = const [];
+  /// 对端清单来源（v1.13.0）：对端可能只报了自己 App 的端口。
+  String _source = 'none';
   bool _loading = true;
   String _loadError = '';
-
   Future<void> _load() async {
     setState(() {
       _loading = true;
       _loadError = '';
     });
     try {
-      final list = await c.remotePorts(widget.peer);
+      final snap = await c.remotePortsSnapshot(widget.peer);
       if (!mounted) return;
       setState(() {
-        _ports = list;
+        _ports = snap.ports;
+        _source = snap.source;
         _loading = false;
       });
     } catch (e) {
@@ -191,10 +193,27 @@ class _PeerDetailPageState extends State<PeerDetailPage> {
                     const Icon(Icons.swap_vert, size: 18, color: QtColors.cyan),
                     const SizedBox(width: 8),
                     Expanded(
-                      child: Text(
-                        '本机端口清单（${_ports.length} 个）',
-                        style: const TextStyle(
-                            fontSize: 14, fontWeight: FontWeight.w600),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '对方端口清单（${_ports.length} 个）',
+                            style: const TextStyle(
+                                fontSize: 14, fontWeight: FontWeight.w600),
+                          ),
+                          // v1.13.0：把来源写清楚，避免用户把「对方只报了
+                          // 自身应用端口」误当成「对方机器上只有这几个端口」。
+                          if (!_loading && _loadError.isEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: Text(
+                                LocalPortsSnapshot(ports: _ports, source: _source)
+                                    .sourceLabel,
+                                style: const TextStyle(
+                                    fontSize: 11, color: QtColors.textMuted),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     if (_loading)
@@ -224,11 +243,14 @@ class _PeerDetailPageState extends State<PeerDetailPage> {
                     ),
                   )
                 else if (_ports.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 12),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
                     child: Text(
-                      '对方未上报任何端口',
-                      style: TextStyle(fontSize: 12.5, color: QtColors.textMuted),
+                      _source == 'own'
+                          ? '对方只上报了自身应用端口，当前为空'
+                          : '对方未上报任何端口（也可能没授权 Shizuku 读不到系统端口表）',
+                      style: const TextStyle(
+                          fontSize: 12.5, color: QtColors.textMuted),
                     ),
                   )
                 else

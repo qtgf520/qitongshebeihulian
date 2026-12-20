@@ -587,25 +587,54 @@ UI 引擎：FlutterActivity 默认引擎 + 通道 .../native（main isolate）
 ## 变更记录追加
 - 2026-12-20：v1.11.0 交付。headless 后台组网引擎 + 唤醒锁语义升级 + filesDir 序列化修复 + 数据迁移。备份 `/root/backup_ws/src_20261220_060316`（改动前）、`/root/backup_ws/src_20261220_v1110_final_pre`（定稿前）与 `src_20261220_v1110_soak`（长测前）。commit 425690a / tag v1.11.0 / Release id 489786532。
 
-## 17. 端口清单互通（2026-12-20 v1.12.0 引入）
-### 17.1 端口来源与权限
-- Android 读 `/proc/net/{tcp,tcp6,udp,udp6}`：TCP 仅 state=0A（LISTEN），UDP 取 port>0（已绑定）；SELinux 允许普通 App 读，**无需 root/Shizuku/运行时权限**。
-- 归属：`uid == Process.myUid()` → own；`uid < 10000` → system；其余 `PackageManager.getPackagesForUid(uid)` 反查包名。
+## 17. 端口清单互通（2026-12-20 v1.12.0 引入 / v1.13.0 重写数据源）
+### 17.1 端口来源与权限（v1.13.0 更正——v1.12.0 的假设是错的）
+- **Android 10+ SELinux 对 `untrusted_app` 域一律拒绝读 `/proc/net/{tcp,tcp6,udp,udp6}`**，
+  真机（vivo V2171A / Android 15 / Enforcing）实测：
+  `avc: denied { read } for name="tcp" dev="proc" scontext=u:r:untrusted_app:s0 tcontext=u:object_r:proc_net_tcp_udp:s0 permissive=0`。
+  换 `/proc/<pid>/net/tcp` 同上下文同样被拒。**v1.12.0 写的「SELinux 允许普通 App 读、无需 root/Shizuku」是错的，勿再回退。**
+- 数据源三级（`LocalPorts.read(ctx)` → `Snapshot(ports, source)`）：
+  1. 直读四张表非空 → `source="direct"`（Android 9 及以下仍允许，零开销）；
+  2. 否则经 Shizuku 以 shell(uid 2000) 身份 `cat` 四张表（一条 `sh -c`、`@@@` 分段，只一次 binder 往返）→ `source="shizuku"`；
+  3. 都不通 → `source="none"`，由 Dart 侧降级列本 App 自己的服务端口（source 记 `own`/`none`）。
+- 采集必须在后台线程：`MeshBackgroundEngine` 用单线程守护池 `ioExec`；`MainActivity` 的 `localPortsSnapshot/localPorts/shizukuStatus` 同样挪 io 线程
+  （`runShell` 超时 8000ms，绝不能在主线程跑）。
+- 归属：`uid == Process.myUid()` → own；`uid < 10000` → system；
+  其余**先** `PackageManager.getPackagesForUid(uid)`，**查不到再**走 shell 的 `cmd package list packages -U`（5 分钟缓存）
+  —— Android 11+ 有包可见性过滤，单靠 PackageManager 只查得到自己。
 - 地址归一：`0.0.0.0`/`::`/全零 IPv6 → `*`；`127.0.0.1`/`::1` 保留原值，由 `LocalPortInfo.exposed` 判定是否对外。
-- Windows 端：`netstat -ano`（TCP 仅 LISTEN，UDP 行无状态列，PID 列索引 3）；Linux 容器优先 `/proc/net`。
+- IPv6 解码：`/proc/net/tcp6` 是「4 个 32 位字、每字小端」——按 4 字节分组、组内反转；IPv4-mapped 还成 `a.b.c.d`；其余交 `InetAddress`。
+- Windows 端：`netstat -ano`（TCP 仅 LISTEN，UDP 行无状态列，PID 列索引 3）；Linux 容器优先 `/proc/net`；来源统一 `desktop` / `none`。
 ### 17.2 接口契约（两端同构）
-- `GET /api/ports` → `{ok:true, count:N, ports:[{port,protocol,localAddr,uid,own,system,owner,endpoint}]}`
-- `GET /api/info` 同步带 `ports` 字段（未注入 portsOf 时为空数组，契约不缩水）。
+- `GET /api/ports` → `{ok:true, count:N, source, full, ports:[{port,protocol,localAddr,uid,own,system,owner,endpoint}]}`
+- `GET /api/info` 同步带 `ports` + `portsSource` + `portsFull`（未注入 portsOf 时 ports 为空数组，契约不缩水）。
+- `source`：`direct|shizuku|desktop` 算全量（`full:true`）；`own|none|unknown` 不算。对端据此决定是否相信「完整」。
 - UDP 发现报文带 `portCount`（只个数，不刷全量清单——避免大包被路由器分片丢包）。
 ### 17.3 缓存与节流
-- 本机端口：init 首刷 + 30s 定时（`_portsTimer`）；`/api/ports` 的 `portsOf` 回调直读 `_localPorts` 缓存，不在请求线程现扫。
-- 对端端口：`MeshController.remotePorts(peer)` 10s 内复用缓存；30s 后台批量刷在线对端。
-### 17.4 Shizuku 路线为什么被否决（勿回退）
-- `dev.rikka.shizuku:api:13.1.5` aar 仅 18 个类（`rikka.shizuku.*` / `rikka.sui.*`）；`Shizuku.newProcess` private、`IShizukuService` 属服务端不在客户端包 → 反射拿不到进程名，必抛 ClassNotFoundException。
-- Shizuku 仅保留「已安装判断 + 拉起引导」两入口（`shizukuInstalled` / `openShizuku`，包名 `moe.shizuku.privileged.api`，scheme `shizuku://`），不引 maven 依赖、不加 build.gradle。
+- 本机端口：init 首刷（先 `refreshShizukuStatus()` 再 `refreshLocalPorts()`）+ 30s 定时（`_portsTimer`）；`/api/ports` 的 `portsOf` 回调直读 `_localPorts` 缓存，不在请求线程现扫。
+- 对端端口：`MeshController.remotePortsSnapshot(peer)` 10s 内复用缓存（缓存同时记 source）；30s 后台批量刷在线对端。
+- 授权成功后等 800ms 再刷状态与端口（授权框是异步确认的）。
+### 17.4 Shizuku 接入要点（v1.13.0，勿回退成反射）
+- 依赖：`dev.rikka.shizuku:api:13.1.5` + `dev.rikka.shizuku:provider:13.1.5`（在 `android/app/build.gradle.kts` 的 `dependencies {}`）。
+- Manifest：`<provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="${applicationId}.shizuku"
+  android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" android:enabled="true" android:exported="true" />`
+  （provider aar 的 manifest 自动带入 `moe.shizuku.manager.permission.API_V23` 与 `moe.shizuku.client.V3_SUPPORT` meta-data）。
+- 调用链：`Shizuku.pingBinder()` → `Shizuku.getVersion()` → `Shizuku.checkSelfPermission()`（0 已授权 / -1 未授权）
+  → 未授权 `Shizuku.requestPermission(10031)`（需有界面）→ 已授权 `IShizukuService.Stub.asInterface(Shizuku.getBinder()).newProcess(arrayOf("sh","-c",script), null, null)`，
+  读 `ParcelFileDescriptor.AutoCloseInputStream(p.inputStream)`，`p.waitFor()`。
+- `IShizukuService` / `IRemoteProcess` 在 `moe.shizuku.server` 包（aidl aar 里），**不需要反射**。
+- 权限状态常量：`PERM_GRANTED=0 / PERM_DENIED=1 / PERM_NO_BINDER=2`；`status()` 输出 `{installed,binderAlive,permission,ready,version}`。
+- 后台引擎没有界面：`MeshBackgroundEngine.requestShizukuPermission` 恒返回 false，授权只能在 UI 引擎点。
 ### 17.5 验证判据
-- 真机：首页本机网络卡出现「本机端口（N）」，含本 App 的 8089 与发现端口 47777。
-- 对端：点在线设备整行进 `PeerDetailPage`，端口列表与对端 `/api/ports` 一致，复制/打开可用。
-- 测试：`flutter test` 50/50（含 `/api/ports` 八字段/ `/api/info` ports / `LocalPortInfo` 回环判定）。
+- 真机未授权：`/api/ports` → `{"source":"own","full":false,"count":2,...}`（本 App 的 8089 + 发现 47777）。
+- 真机授权后：`{"source":"shizuku","full":true,"count":30,...}`，含 `com.qtwl.gateway`(8889)、`com.ai.assistance.operit`(8094) 等真实归属。
+- logcat 诊断关键字：`QtPorts`（`read: direct=0 shizuku=N → source=shizuku` / `→ source=none status={...}`）、`QtShizuku`（`status installed=… alive=… perm=… ver=…`）。
+- 对端：点在线设备整行进 `PeerDetailPage`，标题「对方端口清单（N 个）」+ 来源一行，复制/打开可用。
+- 测试：`flutter test` 53/53（含 `/api/ports` 八字段与来源、`/api/info` portsSource、`LocalPortsSnapshot` 语义 / `LocalPortInfo` 回环判定）。
+### 17.6 编译踩坑（必读，防止再犯）
+- **Kotlin 块注释可嵌套**：KDoc 里写 `/proc/net/*` 会新开一层嵌套注释 → `Syntax error: Unclosed comment`，
+  并连带整个 `object LocalPorts` 解析失败（报一串 `Unresolved reference 'LocalPorts'`）。注释里禁止出现斜杠＋星号组合。
+- **`String` 没有 `forEachLine`**（只有 `File`/`BufferedReader` 版），用 `lineSequence().forEach {}`。
 ## 变更记录追加
 - 2026-12-20：v1.12.0 交付。端口清单互通（自动获取本机端口 + 对端可看/复制/打开 + 单设备详情页 + Shizuku 引导）。备份 `/root/backup_ws/backup_20261220_1054_v1120_pre/src.tar.gz`。
+- 2026-12-20：v1.13.0 交付。端口清单改为「直读 → Shizuku 授权 → 降级」三级 + 来源标注（`source/full`、`portsSource/portsFull`）+ 首页授权引导 + 对端详情页来源展示；修 IPv6 地址解码与包可见性导致的归属空白。备份 `/root/backup_ws/backup_20261220_1420_v1130/src.tar.gz`（定稿前）。

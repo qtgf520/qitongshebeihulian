@@ -77,6 +77,15 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- Shizuku 桥接（v1.13.0）：Shizuku 授权后以 shell 身份读 /proc/net 端口表。
+             authorities 必须为 <应用包名>.shizuku，Shizuku 管理器按此地址投递 binder。 -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <!-- 组网前台服务：常驻保活（中继 / 发现 / HTTP） -->
         <service
             android:name=".MeshForegroundService"

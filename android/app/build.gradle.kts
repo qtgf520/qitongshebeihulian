@@ -84,3 +84,12 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // v1.13.0：安卓 10+ SELinux 对 untrusted_app 禁止读取 /proc/net/{tcp,tcp6,udp,udp6}
+    // （真机 logcat 实测 avc: denied read … proc_net_tcp_udp permissive=0），
+    // 端口清单只能以 shell(uid 2000) 身份读取 → 走 Shizuku 授权后远程执行。
+    // api 只负责客户端调用与 binder；provider 负责把 Shizuku 的 binder 递进本进程。
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+}

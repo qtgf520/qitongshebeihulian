@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.12.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.13.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -39,7 +39,38 @@
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
 
+## v1.13.0：端口清单改用 Shizuku 授权读取 + 来源标注（修 v1.12.0 空表）
+v1.12.0 的端口清单在真机上**恒为空表**。原因不是代码写错，是前提错了：
+Android 10+ 的 SELinux 对普通 App（`untrusted_app` 域）**一律拒绝**读 `/proc/net/{tcp,tcp6,udp,udp6}`，logcat 里是
+`avc: denied { read } … tcontext=u:object_r:proc_net_tcp_udp:s0 permissive=0`。这一版把它彻底修好并做了来源标注。
+### 一、三级数据源：直读 → Shizuku → 降级
+1. **直读**：Android 9 及以下 SELinux 仍放行，免费且零开销（`source="direct"`）。
+2. **Shizuku**：授权后以 shell(uid 2000) 身份 `cat` 四张表（一条 `sh -c`，`@@@` 分段，只一次 binder 往返）→ `source="shizuku"`。
+   新增 `ShizukuBridge`（`pingBinder → checkSelfPermission → requestPermission(10031) → IShizukuService.newProcess`），
+   单线程守护池执行、8 秒超时、超时 `destroy()` 远端进程，任何异常返回 null。
+3. **降级**：都拿不到时，列出本 App 自己确凿在听的服务端口（组网 HTTP / 共享代理 / 运行中的端口转发 / 中继 / UDP 发现），
+   `source="own"`；连这些也没有才是 `none`。空列表从此不再出现。
+### 二、对端能分清「全量」和「降级」
+- `GET /api/ports` → `{ok, count, source, full, ports:[...]}`；`GET /api/info` 同步带 `portsSource` + `portsFull`。
+- `direct|shizuku|desktop` = 全量（`full:true`）；`own|none|unknown` = 降级。Windows 端同步同构。
+### 三、界面
+- 首页「本机端口」区多一行「来源：xxx」；拿不到全量时插黄色引导条，按状态给按钮：
+  「去安装 Shizuku」/「打开 Shizuku」/「授权 Shizuku」/「重新读取」。
+- 对端详情页标题更正为「对方端口清单」，并显示来源；空态区分「对方只上报了自身应用端口」与「对方未上报任何端口」。
+### 四、顺手修掉的两个真机问题
+- **IPv6 地址解错**：`/proc/net/tcp6` 是「4 个 32 位字、每字小端」，旧代码按 4 hex 一组直接拼，解出
+  `0000:0000:0000:0000:FFFF:0000:0100:007F` 这种不存在的地址。改为组内反转，IPv4-mapped 还原成 `127.0.0.1`。
+- **归属包名大片空白**：Android 11+ 的包可见性过滤让 `getPackagesForUid` 只查得到自己。改为查不到时走
+  shell 的 `cmd package list packages -U`（5 分钟缓存）。修复后真机 30 条里 27 条带包名，余下 3 条是系统 uid 1020。
+### 五、验证
+- `flutter analyze` 0 error；`flutter test` 53/53；`go vet` / `go test` / Windows 交叉编译全过
+- 三重验证：libapp.so 快照串 ✅ / `versionName 1.13.0 versionCode 15` ✅ / 签名 SHA-1 `98a40dd4…` ✅
+- 真机：未授权 `source=own, full=false, count=2` → 授权（`grant=0`）后 `source=shizuku, full=true, count=30`
+  （含 `com.qtwl.gateway`(8889)、`com.ai.assistance.operit`(8094)、`sh.haven.app`、`io.github.acedroidx.frp`）
+---
 ## v1.12.0：本机端口清单互通 + 单设备详情页
+
+> ⚠️ 本节有一处事实错误已在 v1.13.0 更正：Android 10+ 并非「零权限可读」，该版本端口清单真机恒为空表。下文保留原始描述作版本追溯。
 这一版把「对方那台机器上到底有哪些服务在监听」变成一眼可见的事：自动扫出本机所有监听端口，
 对端能直接看到、复制地址，或者一键用浏览器打开。
 
@@ -306,8 +337,8 @@ files 我的手机                        # 看对端有什么
 
 ## 功能一览
 
-- 端口清单：自动列出本机所有监听端口（协议 / 地址 / 端口 / 归属应用），对端可查看、复制、一键浏览器打开（v1.12.0）
-- 单设备详情页：点任意在线设备进入，看对端信息 + 它的端口清单（v1.12.0）
+- 端口清单：自动列出本机所有监听端口（协议 / 地址 / 端口 / 归属应用），对端可查看、复制、一键浏览器打开（v1.12.0；v1.13.0 改为 Shizuku 授权读取 + 来源标注）
+- 单设备详情页：点任意在线设备进入，看对端信息 + 它的端口清单（v1.12.0；v1.13.0 加端口来源行）
 - 设备身份：设备名、HTTP 端口、发现端口均可运行时修改，写入本地持久化，重启保留
 - 共享目录管理：添加/移除共享文件，实时看到文件大小与修改时间
 - 文件传输：推送与拉取双向，逐块进度回调节流，任务列表带徽标计数
@@ -421,8 +452,8 @@ files 我的手机                        # 看对端有什么
 |---|---|
 | `GET /` | Web 预览页 |
 | `GET /api/ping` | `{ok:true, rev:1}` — 前台探活用 |
-| `GET /api/info` | `{id,name,port,platform,ips,version,rev,uptime,ports}`（v1.12.0 起带本机端口摘要） |
-| `GET /api/ports` | v1.12.0 新增：`{ok,count,ports:[{port,protocol,localAddr,uid,own,system,owner,endpoint}]}` — 本机监听端口清单 |
+| `GET /api/info` | `{id,name,port,platform,ips,version,rev,uptime,ports,portsSource,portsFull}`（v1.12.0 起带本机端口摘要，v1.13.0 起带来源与是否全量） |
+| `GET /api/ports` | v1.12.0 新增 / v1.13.0 加来源：`{ok,count,source,full,ports:[{port,protocol,localAddr,uid,own,system,owner,endpoint}]}` — `source` 为 `direct`/`shizuku`/`desktop` 时是系统全量，`own`/`none`/`unknown` 为降级（只有本应用端口或没取到） |
 | `GET /api/files` | `{files:[{name,size,modified}]}` |
 | `GET /api/download?name=` | 二进制流，中文名走 RFC5987 `filename*=UTF-8''` |
 | `POST /api/upload?name=` | 收原始字节流（非 multipart）；v1.4.0 起支持 `offset` + `x-qtlink-total` 断点续传 |

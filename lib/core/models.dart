@@ -370,6 +370,60 @@ class LocalPortInfo {
   }
 }
 
+/// 一次本机端口采集的结果 + 数据来源（v1.13.0）。
+///
+/// 为什么要有 source：Android 10+ 的 SELinux 禁止普通 App 读 `/proc/net`，
+/// 端口清单要么经 Shizuku 拿到（`shizuku`）、要么在旧系统直读（`direct`）。
+/// 两条路都不通时必须明确告知 UI（`none`），由调用方降级展示「本 App 自己的
+/// 服务端口」，而不是让用户对着空列表以为功能坏了（v1.12.0 的 bug）。
+class LocalPortsSnapshot {
+  const LocalPortsSnapshot({this.ports = const [], this.source = 'none'});
+  final List<LocalPortInfo> ports;
+
+  /// `direct` 直读 /proc 成功；`shizuku` 经 Shizuku 授权读到；
+  /// `desktop` 非 Android 平台（netstat）；`none` 都拿不到。
+  final String source;
+
+  /// `desktop`（netstat / /proc）同样是系统全量端口表，一并算完整。
+  bool get isFull =>
+      source == 'direct' || source == 'shizuku' || source == 'desktop';
+  bool get isNone => source == 'none';
+  /// 来源的人类可读说明（对端端口展示也复用这一套，保证文案一致）。
+  String get sourceLabel {
+    switch (source) {
+      case 'direct':
+        return '系统端口表（直读）';
+      case 'shizuku':
+        return '系统端口表（Shizuku）';
+      case 'own':
+        return '仅本应用端口（无 Shizuku 授权）';
+      case 'desktop':
+        return '系统端口表（netstat）';
+      case 'unknown':
+        return '来源未知';
+      default:
+        return '未取到端口表';
+    }
+  }
+
+  factory LocalPortsSnapshot.fromJson(Map<String, dynamic> json) {
+    final raw = json['ports'];
+    final out = <LocalPortInfo>[];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is Map) {
+          out.add(LocalPortInfo.fromJson(
+              item.map((k, v) => MapEntry(k.toString(), v))));
+        }
+      }
+    }
+    return LocalPortsSnapshot(
+      ports: out,
+      source: (json['source'] ?? 'none').toString(),
+    );
+  }
+}
+
 /// 共享文件条目。
 class SharedFile {
   SharedFile({
