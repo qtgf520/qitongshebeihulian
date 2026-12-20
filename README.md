@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.10.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.11.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -39,6 +39,24 @@
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
 
+## v1.11.0：后台常在线 + 自启能组网 + 数据不再存缓存
+这一版治两个真痛：**App 切后台就掉线**、**开机自启后搜不到任何设备**，另修掉一个潜伏很久的存储 bug。
+### 一、后台不显示在线：两种表现，一条根因链的两种表现
+- **后台/黑屏掉线**：`needWakeLock` 原先只认「用户手动开极致保活」或「正在共享网络」，前台服务自己跑着反而不持锁。黑屏 CPU 进 Doze，4s/6s/15s/45s 定时器全停，对端 12 秒判死。改成 `running || wakeLockEnabled || shareLockRequired`，服务在跑就持 `PARTIAL_WAKE_LOCK`，12h 上限前自动续期。
+- **退出 App 就掉线**：Activity 销毁后 UI 引擎没了、后台引擎也没起，组网彻底断。现在 `MainActivity.onDestroy()` 会把组网交给服务内的 headless 引擎接管；回到前台时 UI 接管、后台引擎自动停，避免双 isolate 抢端口。
+### 二、自启后找不到设备：自启原来只拉了“空壳服务”
+`BootReceiver` 只调 `MeshForegroundService.start()`，而该服务以前是纯 Kotlin 空壳，不重建 FlutterEngine，Dart 侧 HTTP/UDP/代理一个不启动，所以开机后进程在跑却没组网能力。
+新方案：服务内建**独立** FlutterEngine，跑专用 entrypoint `meshBackgroundMain`（不 `runApp`，只初始化组网引擎），通道走 `.../native/bg`，与 UI 引擎的 `.../native` 物理隔离，调用互不覆盖。
+### 三、顺手修掉：数据居然一直存在缓存里
+真机日志实锤：原生 `filesDir` 返回的是 `java.io.File` 对象，MethodChannel 无法序列化，Dart 侧永远拿到 null → 一直退回 `systemTemp/qtlink`（缓存目录，系统随时清）。改成 `filesDir.absolutePath`，并新增一次性迁移把旧缓存目录的数据搬回 App 私有目录，避免升级后“设备变新机”。
+### 四、验证
+- `flutter analyze` 零 error 零 warning（31 条均为 info）
+- `flutter test` 47 条全部通过
+- 真机实测：`dumpsys power` 可见 `PARTIAL_WAKE_LOCK 'qtlink:mesh'` 已 ACQ
+- 真机实测：退出 Activity 后 logcat 出现 `QtBgEngine: background mesh engine started`
+- `libapp.so` 快照串含 `arm64 android compressed-pointers`
+- Windows 产物名带版本号：`qtlink-windows-amd64-v1.11.0.exe`
+---
 ## v1.10.0：黑屏不掉线 + 权限直进 + P2P 独立热点
 这一版解决三件事：黑屏就掉线、每次启动都跳权限页、以及一个新能力——不用系统手机热点，自己拉起独立 P2P 网络把网借给附近设备。
 ### 黑屏掉线的真因

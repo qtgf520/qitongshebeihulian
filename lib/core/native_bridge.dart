@@ -15,11 +15,23 @@ class NativeBridge {
 
   static final NativeBridge instance = NativeBridge._();
 
-  static const _channel = MethodChannel('com.qitongshebeihulian.abc/native');
+  /// 通道名常量：UI 引擎（main isolate）用默认通道。
+  static const _channelName = 'com.qitongshebeihulian.abc/native';
+
+  /// v1.11.0：headless 后台引擎使用的通道开关。
+  /// 开机自启时组网引擎跑在 service 的独立 FlutterEngine 里，
+  /// 用 /bg 通道避免与 UI 引擎（同名通道）互相覆盖 handler；
+  /// UI 引擎的 main isolate 恒为 false，走默认通道，行为零变化。
+  static bool bgChannel = false;
+
+  /// 通道实例按需缓存（UI / 后台各一个），避免每次调用新建 MethodChannel。
+  static final _uiChannel = const MethodChannel(_channelName);
+  static final _bgChannel = const MethodChannel('$_channelName/bg');
 
   Future<T?> _invoke<T>(String method, [dynamic args]) async {
     try {
-      return await _channel.invokeMethod<T>(method, args);
+      final ch = bgChannel ? _bgChannel : _uiChannel;
+      return await ch.invokeMethod<T>(method, args);
     } catch (_) {
       return null;
     }

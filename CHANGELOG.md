@@ -1,6 +1,30 @@
 # 更新记录
 本文件记录每个对外版本的功能变化。版本号遵循 `主.次.修` 语义化版本。
 ---
+## v1.11.0 — 2026-12-20  后台常在线 + 自启能组网 + 数据迁回私有目录
+### 一、后台不显示在线（两个根因）
+- **唤醒锁语义升级**：`needWakeLock` 从 `wakeLockEnabled || shareLockRequired` 改为 `running || wakeLockEnabled || shareLockRequired`。前台服务在跑就默认持 `PARTIAL_WAKE_LOCK`，黑屏不再进 Doze 停摆定时器；12h 安全上限前由 `wakeRenewRunnable` 自动续期。
+- **退出 App 即断网**：`MainActivity.onDestroy()` 不再把组网交给空壳服务——改为调 `MeshForegroundService.ensureBackgroundEngine()`，由服务内的 headless 引擎接管组网。
+- **双引擎互斥**：`MeshBackgroundEngine.uiActive` 由 Activity 维护；回到前台时 UI 引擎接管并 `stopActive()` 停后台引擎，避免双 isolate 各起一份 HTTP/UDP/定时器。
+### 二、开机自启后找不到设备
+- 新增 `MeshBackgroundEngine.kt`（约 500 行）：服务内建**独立** FlutterEngine，跑专用 entrypoint `meshBackgroundMain`（不 `runApp`，只初始化组网引擎），通道走 `.../native/bg`，与 UI 的 `.../native` 物理隔离。
+- Dart 侧：`lib/main.dart` 新增 `@pragma('vm:entry-point') meshBackgroundMain()`；`NativeBridge.bgChannel` / `MethodChannelPathProbe.bgChannel` 两个静态开关路由通道（UI isolate 恒为 false，行为零变化）。
+- 后台通道覆盖 `MeshController.init()` 用到的全部原生方法（约 35 个），UI 专属方法（pickFiles/openUrl 等）静默 notImplemented。
+- `FlutterLoader` 初始化和引擎创建放到后台线程 + 世代号 `gen` 防竞态，开机直启不会 ANR，也不会建出“幽灵引擎”。
+### 三、潜伏已久的存储 bug
+- 原生 `filesDir` 返回 `java.io.File` 对象，MethodChannel 无法序列化，Dart 侧永远拿到 null → 一直退回 `systemTemp/qtlink`（缓存目录）。双双改为 `absolutePath`。
+- 新增 `LocalStore._migrateFromLegacy()`：首次运行把旧缓存目录的数据搬到 App 私有目录，不覆盖已存在文件，失败不影响启动。
+### 四、其他修复
+- P2P：`p2pConnect` 不再用隐藏构造 `WifiP2pDevice(addr, type)`，改 `WifiP2pConfig{deviceAddress=...}`；所有 P2P 回调统一走主线程 `reply()`；新增 `Log.i` 记录建组/连接/发现失败原因。
+- 后台引擎补上 `setKeepAlive` / `getKeepAlivePrefs` / `setAutoStart` / `stopForegroundService` / `bleScan` 五个方法。
+### 验证
+- `flutter analyze` 31 条全 info，零 error 零 warning
+- `flutter test` 47 条全部通过
+- 真机：`dumpsys power` 见 `PARTIAL_WAKE_LOCK 'qtlink:mesh'` 已 ACQ
+- 真机：退出 Activity 后 logcat 见 `QtBgEngine: background mesh engine started (entrypoint=meshBackgroundMain)`
+- `libapp.so` 快照串含 `arm64 android compressed-pointers`
+- Windows 产物名带版本号：`qtlink-windows-amd64-v1.11.0.exe`
+---
 ## v1.10.0 — 2026-12-17  黑屏掉线根治 + 权限直进 + P2P 独立热点共享
 ### 一、黑屏就掉线：唤醒锁默认关着，Dart 定时器全部停摆
 `MeshForegroundService.acquireWakeLock()` 只在 `wakeLockEnabled` 为真时调用，而该标志默认 `false`。屏幕熄灭后 CPU 进 Doze，Dart 侧 4s 巡检 / 6s 探活 / 15s IP 刷新 / 45s 自动发现全部停摆，UDP 心跳断发，对端 12 秒无心跳判本机离线。

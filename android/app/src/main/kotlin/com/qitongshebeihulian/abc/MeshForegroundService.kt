@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -149,9 +151,18 @@ class MeshForegroundService : Service() {
         var shareLockRequired = false
             private set
 
-        /** 是否需要持锁：用户手动开保活 || 正在共享网络。 */
+        /**
+         * 是否需要持锁（v1.11.0 升级）：
+         * - 前台服务在跑（[running]）就默认持 PARTIAL_WAKE_LOCK：
+         *   用户开了「服务中」就等于要求常驻在线，黑屏/后台时 CPU 若进 Doze，
+         *   Dart 侧 4s/6s/15s/45s 定时器全停、心跳断发，对端 12s 判离线
+         *   ——这是用户反馈「后台不显示在线」的根治点。
+         * - wakeLockEnabled：用户在设置里手动开的「极致保活」，长期有效；
+         * - shareLockRequired：正在给对端共享网络时由 Dart 侧动态置位。
+         * 三者任一为真就持锁；全部为假才释放（省电）。
+         */
         val needWakeLock: Boolean
-            get() = wakeLockEnabled || shareLockRequired
+            get() = running || wakeLockEnabled || shareLockRequired
 
         /** 当前存活的服务实例指针（供静态方法直接操作锁，避免再发一次 start 命令）。 */
         @Volatile
@@ -162,6 +173,28 @@ class MeshForegroundService : Service() {
          *
          * 幂等：值没变时直接返回，避免高频调用反复 acquire/release。
          */
+        /**
+         * v1.11.0：UI 引擎退出后由服务接管组网。
+         *
+         * 场景：用户划掉 App 任务（Activity onDestroy → FlutterEngine 销毁 → UI isolate 消失），
+         * 但前台服务仍在跑。此时不拉起后台引擎，组网就彻底断了 —— 这正是
+         * 「后台不显示在线」的真实根因之一（不只是唤醒锁）。
+         *
+         * 仅在服务活着且当前无 UI 引擎时生效；幂等。
+         */
+        fun ensureBackgroundEngine(ctx: Context) {
+            try {
+                if (MeshBackgroundEngine.uiActive) return
+                val inst = instance ?: return
+                if (inst.bgEngine == null) {
+                    inst.bgEngine = MeshBackgroundEngine(ctx.applicationContext)
+                }
+                inst.bgEngine?.start()
+            } catch (t: Throwable) {
+                Log.w(TAG, "ensureBackgroundEngine failed: ${t.message}")
+            }
+        }
+
         fun setShareLockRequired(ctx: Context, required: Boolean) {
             if (shareLockRequired == required) return
             shareLockRequired = required
@@ -174,6 +207,19 @@ class MeshForegroundService : Service() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    /** v1.11.0：headless 后台组网引擎（独立 FlutterEngine，跑 meshBackgroundMain）。 */
+    private var bgEngine: MeshBackgroundEngine? = null
+    /** v1.11.0：唤醒锁续期 handler，12h 安全上限前 10 分钟自动续。 */
+    private val wakeRenewHandler = Handler(Looper.getMainLooper())
+    private val wakeRenewRunnable = object : Runnable {
+        override fun run() {
+            if (running && needWakeLock) {
+                Log.i(TAG, "wakeLock renew: re-acquire before 12h cap")
+                acquireWakeLock()
+                wakeRenewHandler.postDelayed(this, 11 * 60 * 60 * 1000L)
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -196,9 +242,21 @@ class MeshForegroundService : Service() {
                 startForeground(NOTIF_ID, buildNotification(applicationContext, "组网服务运行中"))
                 running = true
                 instance = this
-                // v1.10.0：持锁判定从「只看手动开关」改为「手动开关 || 正在共享网络」。
-                // 黑屏掉线的根因就在这里——旧逻辑默认不持锁，屏幕一关 Timer 全停。
+                // v1.11.0：持锁判定升级为「前台服务在跑 || 手动保活 || 正在共享网络」。
+                // 只要前台服务在跑就默认持 PARTIAL_WAKE_LOCK，根治「后台/黑屏不在线」。
                 if (needWakeLock) acquireWakeLock() else releaseWakeLock()
+                // 12h 安全上限前 10 分钟自动续期，避免长时间在线后锁静默释放。
+                if (needWakeLock) {
+                    wakeRenewHandler.postDelayed(wakeRenewRunnable, 11 * 60 * 60 * 1000L)
+                }
+                // v1.11.0：拉起 headless 后台组网引擎（幂等，重复调用直接返回）。
+                // 仅当 UI 引擎不在前台时启动，避免双 isolate 并存。
+                if (!MeshBackgroundEngine.uiActive) {
+                    if (bgEngine == null) {
+                        bgEngine = MeshBackgroundEngine(applicationContext)
+                    }
+                    bgEngine?.start()
+                }
                 MeshTileService.requestUpdate(applicationContext)
             }
         }
@@ -222,6 +280,10 @@ class MeshForegroundService : Service() {
 
     override fun onDestroy() {
         releaseWakeLock()
+        wakeRenewHandler.removeCallbacks(wakeRenewRunnable)
+        // v1.11.0：释放 headless 后台引擎，避免 Dart isolate 泄漏。
+        bgEngine?.stop()
+        bgEngine = null
         running = false
         // v1.10.0：清实例指针，避免静态方法操作到已销毁的服务。
         if (instance === this) instance = null
@@ -265,7 +327,8 @@ class MeshForegroundService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
                 setReferenceCounted(false)
-                acquire(12 * 60 * 60 * 1000L) // 上限 12 小时，到期由服务续期，防止泄漏
+                // v1.11.0：先持 12h 安全上限防泄漏；到点前由服务侧续期。
+                acquire(12 * 60 * 60 * 1000L)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "wakelock failed: ${t.message}")

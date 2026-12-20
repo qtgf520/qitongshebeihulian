@@ -551,3 +551,33 @@ strings -a /tmp/chk/lib/arm64-v8a/libapp.so | grep -oE 'product[^"]{0,160}' | he
 - 部分 ROM（vivo/小米）createGroup 需要用户在系统弹窗二次确认，不能假设静默成功。
 - 没有 WiFi Direct 的机型降级为「同 WiFi + 手动授权」，不得崩溃。
 - P2P 组建立后，主设备必须自动持 wakelock（见第 13 章）。
+
+## 16. 【必读】headless 后台组网引擎（2026-12-20 v1.11.0 引入）
+### 16.1 为什么
+v1.10.0 的两个遗留故障同根同源：
+1. **后台/黑屏不在线**：`needWakeLock` 不含 `running`，前台服务在跑却不持唤醒锁；且退出 Activity 后无人接管组网。
+2. **自启后找不到设备**：`BootReceiver` 只拉 `MeshForegroundService`（纯 Kotlin 空壳），不重建 FlutterEngine，Dart 侧 HTTP/UDP/代理全不启动。
+### 16.2 架构
+```
+UI 引擎：FlutterActivity 默认引擎 + 通道 .../native（main isolate）
+后台引擎：MeshForegroundService 内独立 FlutterEngine + 通道 .../native/bg（meshBackgroundMain isolate）
+```
+- 两引擎互斥：`MeshBackgroundEngine.uiActive`（由 Activity onCreate 置 true、onDestroy 置 false）；后台引擎启动前先查 `uiActive`，创建用后台线程 + 世代号 `gen` 防竞态。
+- 后台入口 `meshBackgroundMain`（lib/main.dart，带 `@pragma('vm:entry-point')`，否则 release AOT 摇树掉）：不 `runApp`，只 `MeshController.instance.init()`，首行置 `NativeBridge.bgChannel = true; MethodChannelPathProbe.bgChannel = true`。
+- 通道实例缓存为静态 `_uiChannel` / `_bgChannel`（MethodChannel 是 const，UI/后台各一个，不要每次调用 new）。
+### 16.3 DartExecutor 销毁（编译期踩坑实锤）
+- 当前 Flutter 版本的 `DartExecutor` **没有** `destroyDartIsolate()` 方法，销毁后台引擎必须 `FlutterEngine.destroy()`（javap 反编译 flutter.jar 确认）。
+- `DartEntrypoint` 构造是 `(String pathToBundle, String dartEntrypointFunctionName)`，bundle 用 `FlutterInjector.instance().flutterLoader().findAppBundlePath()`。
+### 16.4 P2P 公开 SDK 陷阱
+- `WifiP2pDevice(address, type)` 是系统内部构造，公开 SDK 不可用；连接只用 `WifiP2pConfig{ deviceAddress = ... }`。
+- 所有系统 P2P 回调不在主线程，MethodChannel.Result 回调必须切回主线程（`mainHandler.post { result.success(...) }`）。
+### 16.5 filesDir 序列化 bug（潜伏至 v1.10.0 才发现）
+- `MethodChannel.result.success(java.io.File)` 报 `Unsupported value: ... of type 'class java.io.File'`，Dart 侧拿到 null → 数据全落 `systemTemp/qtlink`（缓存目录）。
+- 必须返回 `absolutePath` 字符串。老数据用 `LocalStore._migrateFromLegacy()` 一次性迁移，不覆盖新目录已有文件。
+### 16.6 真机验证判据
+- 黑屏/后台在线：`dumpsys power | grep qtlink` 见 `PARTIAL_WAKE_LOCK 'qtlink:mesh' ACQ`。
+- 后台引擎拉起：`logcat -d | grep QtBgEngine` 见 `background mesh engine started (entrypoint=meshBackgroundMain)`。
+- 双引擎互斥：开 App 时 logcat 见 `skip bg engine: UI engine active`（若出现两条 started 日志即互斥失效）。
+
+## 变更记录追加
+- 2026-12-20：v1.11.0 交付。headless 后台组网引擎 + 唤醒锁语义升级 + filesDir 序列化修复 + 数据迁移。备份 `/root/backup_ws/src_20261220_060316`（改动前）、`/root/backup_ws/src_20261220_v1110_pre`（v1.11.0 定稿前）。

@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'core/local_store.dart';
+import 'core/native_bridge.dart';
 import 'core/mesh_controller.dart';
 import 'core/models.dart';
 import 'core/onboarding.dart';
@@ -13,6 +15,28 @@ import 'ui/permission_guide.dart';
 import 'ui/settings_page.dart';
 import 'ui/status_panel.dart';
 import 'ui/transfers_page.dart';
+
+/// v1.11.0：headless 后台组网入口（开机自启 / 被系统杀掉后重建服务时调用）。
+///
+/// 与 [main] 的区别：不 runApp、不建 UI，只初始化 MeshController 的核心组网引擎
+/// （HTTP 服务 / UDP 发现 / 代理 / 心跳 / 网络监听），让「自启后不打开 App 也能被
+/// 附近设备发现」。原生侧由 MeshForegroundService 用独立 FlutterEngine 调起。
+///
+/// 为什么需要独立入口：Flutter 的 DartExecutor 只能指定一个 entrypoint，UI 用 main，
+/// 后台用 meshBackgroundMain，两者共享同一个 MeshController 单例语义（各自 isolate）。
+@pragma('vm:entry-point')
+Future<void> meshBackgroundMain() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    // 后台 isolate 走 /bg 通道：与 UI 引擎的同名通道物理隔离。
+    NativeBridge.bgChannel = true;
+    MethodChannelPathProbe.bgChannel = true;
+    // 后台不申请权限（无前台交互），只静默初始化组网引擎。
+    await MeshController.instance.init();
+  } catch (_) {
+    // 后台入口绝不崩：初始化失败只留日志，由服务侧的唤醒锁/通知保活兜底。
+  }
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();

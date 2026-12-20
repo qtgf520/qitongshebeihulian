@@ -139,7 +139,7 @@ class MeshController extends ChangeNotifier {
     onPeer: _onPeerBeacon,
   );
 
-  static const String appVersion = '1.10.0';
+  static const String appVersion = '1.11.0';
 
   LocalStore get store => LocalStore.instance;
 

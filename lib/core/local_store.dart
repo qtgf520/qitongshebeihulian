@@ -80,6 +80,11 @@ class LocalStore {
     if (!await _root.exists()) {
       await _root.create(recursive: true);
     }
+    // v1.11.0 数据迁移：早年 filesDir 返回 File 对象导致 Dart 侧拿不到，
+    // 数据全落在 systemTemp/qtlink（缓存目录，会被系统清理）。
+    // 现在 filesDir 修成 absolutePath，首次运行把旧缓存目录的数据搬过来，
+    // 避免升级后身份/配置/传输历史归零。
+    await _migrateFromLegacy(base);
     sharedDir = Directory('${_root.path}/shared');
     if (!await sharedDir.exists()) {
       await sharedDir.create(recursive: true);
@@ -88,7 +93,35 @@ class LocalStore {
     _inited = true;
   }
 
-  Future<Directory?> _resolvePrivateDir() async {
+    /// v1.11.0：从旧缓存目录迁移数据（只在目标目录还没有 identity.json 时执行）。
+  ///
+  /// 背景：v1.10.0 及更早，原生侧 `filesDir` 返回 `java.io.File` 对象，
+  /// MethodChannel 无法序列化，Dart 侧永远拿到 null → 退回 `systemTemp/qtlink`。
+  /// 修好后首次启动把旧数据搬过来，避免用户升级后「设备变新机」。
+  Future<void> _migrateFromLegacy(Directory? newBase) async {
+    if (newBase == null) return;
+    try {
+      final legacy = Directory('${Directory.systemTemp.path}/qtlink');
+      if (legacy.path == _root.path) return;
+      if (!await legacy.exists()) return;
+      final newId = File('${_root.path}/identity.json');
+      if (await newId.exists()) return; // 已迁移过或本就在用新目录
+      final legacyId = File('${legacy.path}/identity.json');
+      if (!await legacyId.exists()) return;
+      await for (final e in legacy.list(recursive: false)) {
+        if (e is! File) continue;
+        final name = e.uri.pathSegments.isEmpty ? '' : e.uri.pathSegments.last;
+        if (name.isEmpty) continue;
+        final dst = File('${_root.path}/$name');
+        if (await dst.exists()) continue; // 不覆盖新目录已有文件
+        await e.copy(dst.path);
+      }
+    } catch (_) {
+      // 迁移失败不影响启动，最坏情况是用户重新配置一遍。
+    }
+  }
+
+Future<Directory?> _resolvePrivateDir() async {
     // Android 上通过原生桥返回 filesDir；其他平台用当前目录。
     try {
       final dir = await const MethodChannelPathProbe().filesDir();
@@ -320,11 +353,19 @@ class LocalStore {
 class MethodChannelPathProbe {
   const MethodChannelPathProbe();
 
-  static const _channel = MethodChannel('com.qitongshebeihulian.abc/native');
+  /// 通道名常量：UI 引擎（main isolate）用默认通道。
+  static const _channelName = 'com.qitongshebeihulian.abc/native';
+  /// v1.11.0：与 NativeBridge.bgChannel 同步的后台通道开关。
+  static bool bgChannel = false;
+
+  /// 通道实例按需缓存（UI / 后台各一个），避免每次调用新建 MethodChannel。
+  static const _uiChannel = MethodChannel(_channelName);
+  static const _bgChannel = MethodChannel('$_channelName/bg');
 
   Future<String?> filesDir() async {
     try {
-      return await _channel.invokeMethod<String>('filesDir');
+      final ch = bgChannel ? _bgChannel : _uiChannel;
+      return await ch.invokeMethod<String>('filesDir');
     } catch (_) {
       return null;
     }

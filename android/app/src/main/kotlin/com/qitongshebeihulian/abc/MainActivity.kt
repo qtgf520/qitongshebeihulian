@@ -104,6 +104,9 @@ class MainActivity : FlutterActivity() {
             }
         } catch (_: Throwable) {
         }
+        // v1.11.0：UI 引擎接管组网，避免与后台引擎双 isolate 并存。
+        MeshBackgroundEngine.uiActive = true
+        try { MeshBackgroundEngine.stopActive() } catch (_: Throwable) {}
     }
 
     /**
@@ -191,7 +194,7 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
-                    "filesDir" -> result.success(filesDir)
+                    "filesDir" -> result.success(filesDir.absolutePath)
                     "nativeLibDir" -> result.success(applicationInfo.nativeLibraryDir)
                     "deviceModel" -> result.success(Build.MODEL ?: "")
                     "localAddresses" -> localAddresses(result)
@@ -368,6 +371,12 @@ class MainActivity : FlutterActivity() {
         p2pReceiver = null
         try {
             io.shutdownNow()
+        } catch (_: Throwable) {
+        }
+        // v1.11.0：UI 引擎销毁，把组网交给后台引擎接管，避免「退出 App 即掉线」。
+        MeshBackgroundEngine.uiActive = false
+        try {
+            MeshForegroundService.ensureBackgroundEngine(applicationContext)
         } catch (_: Throwable) {
         }
         super.onDestroy()
