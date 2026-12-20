@@ -22,6 +22,7 @@
 - `flutter test` 47 条全部通过
 - 真机：`dumpsys power` 见 `PARTIAL_WAKE_LOCK 'qtlink:mesh'` 已 ACQ
 - 真机：退出 Activity 后 logcat 见 `QtBgEngine: background mesh engine started (entrypoint=meshBackgroundMain)`
+- **锁屏 5 分钟长测通过**：熄屏 5 分钟后 `/api/info` uptime 325→643 秒持续递增，本机 UDP 47777 心跳仍按 2.5s/次发出（外部抓包 25s 收 66 包），黑屏不掉线确认修复
 - `libapp.so` 快照串含 `arm64 android compressed-pointers`
 - Windows 产物名带版本号：`qtlink-windows-amd64-v1.11.0.exe`
 ---

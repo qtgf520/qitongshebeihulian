@@ -579,5 +579,10 @@ UI 引擎：FlutterActivity 默认引擎 + 通道 .../native（main isolate）
 - 后台引擎拉起：`logcat -d | grep QtBgEngine` 见 `background mesh engine started (entrypoint=meshBackgroundMain)`。
 - 双引擎互斥：开 App 时 logcat 见 `skip bg engine: UI engine active`（若出现两条 started 日志即互斥失效）。
 
+### 16.7 锁屏 5 分钟长测判据（v1.11.0 已实测通过）
+1. 熄屏（keyevent 26）5 分钟后：`/api/ping` 与 `/api/info` 仍 200，uptime 持续递增（实测 325→643 秒）。
+2. 本机 UDP 47777 心跳仍按 2.5s/次发出（外部抓包 25s 收 66 包）。Doze 下唤醒锁会显示 `DISABLED mIsFrozen` 属正常表象：App 在 deviceidle 白名单内（`dumpsys deviceidle whitelist` 可见 `user,com.qitongshebeihulian.abc`），网络包到达即解冻执行，定时器不停摆，心跳不断——这才是「黑屏不掉线」的真实判据（锁本身被冻结不影响发包）。
+3. 亮屏后唤醒锁恢复 ACQ。实测设备已在白名单；若新设备不在，引导用户「忽略电池优化」+「自启动」开关。
+
 ## 变更记录追加
-- 2026-12-20：v1.11.0 交付。headless 后台组网引擎 + 唤醒锁语义升级 + filesDir 序列化修复 + 数据迁移。备份 `/root/backup_ws/src_20261220_060316`（改动前）、`/root/backup_ws/src_20261220_v1110_pre`（v1.11.0 定稿前）。
+- 2026-12-20：v1.11.0 交付。headless 后台组网引擎 + 唤醒锁语义升级 + filesDir 序列化修复 + 数据迁移。备份 `/root/backup_ws/src_20261220_060316`（改动前）、`/root/backup_ws/src_20261220_v1110_final_pre`（定稿前）与 `src_20261220_v1110_soak`（长测前）。commit 425690a / tag v1.11.0 / Release id 489786532。
