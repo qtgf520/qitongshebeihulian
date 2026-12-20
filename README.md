@@ -7,7 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/Android-24%2B-4F46E5">
 <img alt="platform" src="https://img.shields.io/badge/Windows-x64-4F46E5">
 <img alt="flutter" src="https://img.shields.io/badge/Flutter-3.50-06B6D4">
-<img alt="version" src="https://img.shields.io/badge/version-1.11.0-0F172A">
+<img alt="version" src="https://img.shields.io/badge/version-1.12.0-0F172A">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-06B6D4">
 </p>
 
@@ -39,6 +39,38 @@
 
 网络断连后 socket 绑在消失网卡上**不会**报错只会静默丢包，v1.3.0 已通过原生 `NetworkCallback` + Dart 侧 socket 重建彻底根治。
 
+## v1.12.0：本机端口清单互通 + 单设备详情页
+这一版把「对方那台机器上到底有哪些服务在监听」变成一眼可见的事：自动扫出本机所有监听端口，
+对端能直接看到、复制地址，或者一键用浏览器打开。
+
+### 一、自动获取本机所有监听端口（零权限）
+- 新增原生 `LocalPorts`（Kotlin，174 行）：直接读 `/proc/net/tcp|tcp6|udp|udp6`，TCP 只取 LISTEN、UDP 取已绑定端口，去重后按协议与端口排序。
+- **不需要 root / Shizuku / 任何运行时权限**：Android 的 SELinux `proc_net` 域本就允许普通 App 读 `/proc/net/*`。
+- 归属识别：`uid == 本应用 uid` 标「本应用」，`uid < 10000` 标「系统」，其余用 `PackageManager.getPackagesForUid` 反查包名。
+- 地址归一：`0.0.0.0` / `::` 统一成 `*`（全接口对外），回环地址保留原值。
+
+### 二、对端能看 / 能复制 / 能直接打开
+- 新接口 `GET /api/ports` → `{ok, count, ports:[{port,protocol,localAddr,uid,own,system,owner,endpoint}]}`。
+- `/api/info` 同步带上 `ports` 字段，一次探活就能拿到摘要。八字段两端（Android / Windows）完全同构。
+- Windows 端同构：`windows_app/ports.go`（`netstat -ano` + Linux `/proc/net/*` 双路）+ 同名路由。
+
+### 三、界面
+- 首页「本机网络」卡内新增「本机端口」区：逐条列出 `ip:port`，点一下复制，点图标直接浏览器打开。
+- 新增 `PeerDetailPage`：点任意在线设备整行即进入——上方是对端信息（平台/机型/链路/组网IP/时延/文件数），下方是它的端口清单，每项可复制、可打开。
+- 设备操作菜单新增「查看设备详情与端口」入口；长按仍可快速复制 `ip:port`。
+- 缓存节流：本机 30 秒刷一次；对端 10 秒内复用缓存、30 秒后台批量刷新，不反复苛打对方。
+- UDP 广播只附 `portCount`（个数），不带全量清单，避免广播包过大被路由器丢；要清单走 `/api/ports`。
+
+### 四、Shizuku 引导入口（不是必须）
+- 新增 `shizukuInstalled()`（查 `moe.shizuku.privileged.api`）与 `openShizuku()`（`shizuku://` 拉起，失败回退 `setPackage`）。
+- **端口归属刻意不走 Shizuku 反射**：反编译 `dev.rikka.shizuku:api:13.1.5` 的 aar 证实仅 18 个类，`Shizuku.newProcess` 是 private、`IShizukuService` 属服务端不在客户端包里，反射必抛异常。UID 反查零权限就能拿全，还少一个三方依赖。
+
+### 五、验证
+- `flutter analyze` 32 条全 info，零 error 零 warning；`flutter test` 50/50 全绿（新增 3 条端口用例）
+- `go vet ./...` 通过；`GOOS=windows GOARCH=amd64` 交叉编译成功（6,025,728 字节）
+- `libapp.so` 快照串含 `arm64 android compressed-pointers`；APK 31,491,960 字节；`versionName 1.12.0 / versionCode 14`
+- Windows 产物名带版本号：`qtlink-windows-amd64-v1.12.0.exe`
+---
 ## v1.11.0：后台常在线 + 自启能组网 + 数据不再存缓存
 这一版治两个真痛：**App 切后台就掉线**、**开机自启后搜不到任何设备**，另修掉一个潜伏很久的存储 bug。
 ### 一、后台不显示在线：两种表现，一条根因链的两种表现
@@ -274,6 +306,8 @@ files 我的手机                        # 看对端有什么
 
 ## 功能一览
 
+- 端口清单：自动列出本机所有监听端口（协议 / 地址 / 端口 / 归属应用），对端可查看、复制、一键浏览器打开（v1.12.0）
+- 单设备详情页：点任意在线设备进入，看对端信息 + 它的端口清单（v1.12.0）
 - 设备身份：设备名、HTTP 端口、发现端口均可运行时修改，写入本地持久化，重启保留
 - 共享目录管理：添加/移除共享文件，实时看到文件大小与修改时间
 - 文件传输：推送与拉取双向，逐块进度回调节流，任务列表带徽标计数
@@ -387,7 +421,8 @@ files 我的手机                        # 看对端有什么
 |---|---|
 | `GET /` | Web 预览页 |
 | `GET /api/ping` | `{ok:true, rev:1}` — 前台探活用 |
-| `GET /api/info` | `{id,name,port,platform,ips,version,rev,uptime}` |
+| `GET /api/info` | `{id,name,port,platform,ips,version,rev,uptime,ports}`（v1.12.0 起带本机端口摘要） |
+| `GET /api/ports` | v1.12.0 新增：`{ok,count,ports:[{port,protocol,localAddr,uid,own,system,owner,endpoint}]}` — 本机监听端口清单 |
 | `GET /api/files` | `{files:[{name,size,modified}]}` |
 | `GET /api/download?name=` | 二进制流，中文名走 RFC5987 `filename*=UTF-8''` |
 | `POST /api/upload?name=` | 收原始字节流（非 multipart）；v1.4.0 起支持 `offset` + `x-qtlink-total` 断点续传 |
@@ -413,7 +448,7 @@ files 我的手机                        # 看对端有什么
 ```bash
 flutter pub get
 flutter analyze          # 应为 0 error / 0 warning
-flutter test             # 20 项测试（11 单测 + 9 端到端）
+flutter test             # 50 项测试全绿
 flutter build apk --release --target-platform android-arm64
 ```
 
@@ -454,7 +489,8 @@ lib/
     mesh_controller.dart 状态聚合中枢
   ui/
     widgets.dart         通用组件
-    mesh_page.dart       组网主页 + 对端文件浏览
+    mesh_page.dart       组网主页 + 本机端口区 + 对端文件浏览
+    peer_detail_page.dart 单设备详情页（对端信息 + 端口清单）
     files_page.dart      共享目录管理
     transfers_page.dart  传输任务进度
     settings_page.dart   设备名 / 端口 / 状态
