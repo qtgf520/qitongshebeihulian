@@ -72,3 +72,9 @@ android/local.properties
 # windows_app 编译产物不入库（源码可编译，产物随 Release 分发）
 windows_app/*.exe
 windows_app/qtlink-linux
+
+# Flutter 本机生成的构建环境文件（含绝对路径，跨机器无意义，v1.14.0 清理）
+ios/Flutter/Generated.xcconfig
+ios/Flutter/flutter_export_environment.sh
+ios/Flutter/ephemeral/
+macos/Flutter/ephemeral/
