@@ -42,9 +42,31 @@ class MeshForegroundService : Service() {
         const val ACTION_START = "com.qitongshebeihulian.abc.START_MESH"
         const val ACTION_STOP = "com.qitongshebeihulian.abc.STOP_MESH"
 
+        /** v1.14.0：标记这次 ACTION_STOP 由通知栏「退出组网」按钮发出。 */
+        const val EXTRA_FROM_NOTIFICATION = "from_notification"
+
         @Volatile
         var running = false
             private set
+
+        /**
+         * v1.14.0：用户在通知栏点了「退出」的一次性请求标志。
+         *
+         * 为什么需要它：通知 action 只能停掉**原生前台服务**，但组网真正跑在
+         * Dart isolate 里（HTTP / UDP / 中继 / 转发）。UI 引擎存活时（用户开着界面
+         * 直接点通知退出），isolate 不会被销毁，光停服务会出现「通知没了但还在组网」
+         * 的错位。这里留一个单向标志，由 Dart 侧巡检时自行收尾。
+         */
+        @Volatile
+        var stopRequested = false
+            private set
+
+        /** 读取并清除退出请求（Dart 侧每轮巡检调用一次，天然幂等）。 */
+        fun consumeStopRequest(): Boolean {
+            if (!stopRequested) return false
+            stopRequested = false
+            return true
+        }
 
         /** 是否持有唤醒锁（用户可在设置里开关）。 */
         @Volatile
@@ -123,6 +145,40 @@ class MeshForegroundService : Service() {
             @Suppress("DEPRECATION")
             builder.setDefaults(0)
             if (pi != null) builder.setContentIntent(pi)
+            // v1.14.0：常驻通知加「退出组网」按钮（用户诉求「通知栏加一个退出按钮」）。
+            //
+            // 为什么用 PendingIntent.getService 而不是 getBroadcast：
+            // ACTION_STOP 在 onStartCommand 里已有完整收尾链路（释放唤醒锁、停前台、
+            // stopSelf、刷新磁贴），直接复用即可，不必再新增一个 Receiver 组件。
+            //
+            // 为什么这在 Android 8+/12+ 的后台服务限制下合法：
+            // 用户点通知上的 action 属于「用户交互」，系统会把本进程临时加入白名单，
+            // 允许 startService；不需要 startForegroundService（否则会因未在 5 秒内
+            // 调 startForeground 而抛异常）。
+            try {
+                val stopPi = PendingIntent.getService(
+                    ctx,
+                    1,
+                    Intent(ctx, MeshForegroundService::class.java).apply {
+                        action = ACTION_STOP
+                        // 只有这里带 extra，Dart 侧 stopForegroundService() 不带，
+                        // 从而不会误置「用户主动退出」标志（见 onStartCommand 说明）。
+                        putExtra(EXTRA_FROM_NOTIFICATION, true)
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                // 用系统内置图标，零自定义资源依赖（与 setSmallIcon 同一策略）。
+                val stopIcon = android.graphics.drawable.Icon.createWithResource(
+                    ctx,
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                )
+                builder.addAction(
+                    Notification.Action.Builder(stopIcon, "退出组网", stopPi).build()
+                )
+            } catch (t: Throwable) {
+                // 极端 ROM 上加 action 失败也绝不能带崩通知本身。
+                Log.w(TAG, "addAction failed: ${t.message}")
+            }
             return builder.build()
         }
 
@@ -229,6 +285,12 @@ class MeshForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                // v1.14.0：只有「通知栏退出按钮」才置一次性标志让 Dart 侧收尾。
+                //
+                // 为什么必须用 extra 区分来源：动作常量是共用的，Dart 侧设置页/磁贴
+                // 关闭保活时也会发 ACTION_STOP。若不分来源就一律置标志，用户下次手动
+                // 启动组网会被残留标志立刻停掉（自己把自己踢下线）。
+                stopRequested = intent?.getBooleanExtra(EXTRA_FROM_NOTIFICATION, false) == true
                 releaseWakeLock()
                 running = false
                 stopForeground(true)

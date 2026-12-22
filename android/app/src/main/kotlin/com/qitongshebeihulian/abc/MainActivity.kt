@@ -231,6 +231,10 @@ class MainActivity : FlutterActivity() {
                         MeshForegroundService.stop(applicationContext)
                         result.success(true)
                     }
+                    // v1.14.0：Dart 侧巡检消费「通知栏退出」请求（读即清，幂等）。
+                    "consumeStopRequest" -> result.success(
+                        MeshForegroundService.consumeStopRequest()
+                    )
                     "foregroundServiceState" -> result.success(
                         mapOf(
                             "running" to MeshForegroundService.running,
@@ -390,6 +394,24 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                     }
+                    // v1.14.0：包名 → 应用图标 PNG 字节（供 /api/icon 按需下发）
+                    "appIcon" -> {
+                        val pkg = call.argument<String>("pkg") ?: ""
+                        io.execute {
+                            try {
+                                if (!AppInfo.isSafePkg(pkg)) {
+                                    main.post { result.success(null) }
+                                } else {
+                                    val bytes = AppInfo.iconPng(applicationContext, pkg)
+                                    main.post {
+                                        result.success(bytes?.map { it.toInt() and 0xFF })
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                                main.post { result.success(null) }
+                            }
+                        }
+                    }
                     "shizukuStatus" -> {
                         io.execute {
                             try {
@@ -451,6 +473,8 @@ class MainActivity : FlutterActivity() {
                 "own" to m.own,
                 "system" to m.system,
                 "owner" to m.owner,
+                // v1.14.0：应用显示名（对端展示用，取不到为空串）
+                "appName" to m.appName,
                 "endpoint" to (m.localAddr + ":" + m.port),
             )
         }

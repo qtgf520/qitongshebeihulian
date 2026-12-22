@@ -87,6 +87,8 @@ class MeshBackgroundEngine(private val ctx: Context) {
                 "own" to m.own,
                 "system" to m.system,
                 "owner" to m.owner,
+                // v1.14.0：应用显示名（与 UI 引擎同契约）
+                "appName" to m.appName,
                 "endpoint" to (m.localAddr + ":" + m.port),
             )
         }
@@ -242,6 +244,11 @@ class MeshBackgroundEngine(private val ctx: Context) {
                             MeshForegroundService.stop(ctx)
                             result.success(true)
                         }
+                        // v1.14.0：后台引擎同样要能消费「通知栏退出」请求。
+                        "consumeStopRequest" -> reply(
+                            result,
+                            MeshForegroundService.consumeStopRequest(),
+                        )
                         "bleScan" -> result.success(ble?.startScanning() ?: false)
 
                         "setShareLock" -> {
@@ -284,6 +291,20 @@ class MeshBackgroundEngine(private val ctx: Context) {
                                         "ports" to emptyList<Map<String, Any?>>(),
                                     )
                                 )
+                            }
+                        }
+                        // v1.14.0：包名 → 应用图标 PNG 字节（与 UI 引擎同契约）
+                        "appIcon" -> ioExec.execute {
+                            try {
+                                val pkg = call.argument<String>("pkg") ?: ""
+                                if (!AppInfo.isSafePkg(pkg)) {
+                                    reply(result, null)
+                                } else {
+                                    val bytes = AppInfo.iconPng(ctx, pkg)
+                                    reply(result, bytes?.map { it.toInt() and 0xFF })
+                                }
+                            } catch (_: Throwable) {
+                                reply(result, null)
                             }
                         }
                         "shizukuStatus" -> ioExec.execute {

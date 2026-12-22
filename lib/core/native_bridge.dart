@@ -437,6 +437,16 @@ class NativeBridge {
     return await _invoke<bool>('updateNotification', {'text': text}) ?? false;
   }
 
+  /// 消费「通知栏点了退出组网」的一次性请求（v1.14.0）。
+  ///
+  /// 为什么不直接靠服务停止事件：通知 action 只停原生前台服务，
+  /// 而 HTTP/UDP/心跳跑在 Dart isolate 里（UI 引擎存活时不会被销毁）。
+  /// 原生侧置 [stopRequested] 标志，这里读即清（幂等），由巡检循环收尾。
+  Future<bool> consumeStopRequest() async {
+    if (!isAndroid) return false;
+    return await _invoke<bool>('consumeStopRequest') ?? false;
+  }
+
   // ------------------------------------------------------ 本机端口清单（v1.12.0）
   /// 读取本机所有监听端口（TCP LISTEN + UDP 绑定）。
   ///
@@ -456,6 +466,22 @@ class NativeBridge {
   /// 兼容旧签名（只取清单，不带来源标记）。
   Future<List<LocalPortInfo>> localPorts() async =>
       (await localPortsSnapshot()).ports;
+
+  /// 包名 → 应用图标 PNG 字节（v1.14.0）。
+  ///
+  /// 为什么按需取而不是随 /api/ports 一起下发：图标每个约 3KB，
+  /// 30 个端口就是 90KB，而端口清单每 30 秒刷一次——会把局域网打满。
+  /// 这里返回 null 表示拿不到（非 Android / 无该包 / 提取失败），调用方回退占位图标。
+  Future<List<int>?> appIcon(String pkg) async {
+    if (!isAndroid || pkg.isEmpty) return null;
+    try {
+      final raw = await _invoke<List<dynamic>>('appIcon', {'pkg': pkg});
+      if (raw == null || raw.isEmpty) return null;
+      return raw.map((e) => e is int ? e : int.tryParse('$e') ?? 0).toList();
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// Shizuku 当前状态（v1.13.0）：installed / binderAlive / permission / ready / version。
   /// permission: 0 已授权 / 1 未授权 / 2 binder 不在；ready = binder 在且已授权。

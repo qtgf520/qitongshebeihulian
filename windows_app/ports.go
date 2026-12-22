@@ -23,7 +23,11 @@ type PortInfo struct {
 	Own       bool   `json:"own"`
 	System    bool   `json:"system"`
 	Owner     string `json:"owner"`
-	Endpoint  string `json:"endpoint"`
+	// AppName 归属应用的显示名（v1.14.0，手机端用来展示「哪个 App 在监听」）。
+	// Windows 侧取进程可执行文件名（如 chrome.exe）；Linux 侧取 /proc/<pid>/comm。
+	// 取不到就空串，由对端 UI 回落显示 Owner。
+	AppName  string `json:"appName"`
+	Endpoint string `json:"endpoint"`
 }
 
 // localPorts 取本机全部监听端口（TCP LISTEN + UDP 绑定）。
@@ -124,12 +128,14 @@ func portsFromNetstat() []PortInfo {
 		}
 		// 归属：Windows netstat 末尾是 PID（UDP 行没有状态列，PID 在索引 3）。
 		owner := ""
+		pidVal := 0
 		pidIdx := len(fields) - 1
 		if isUDP && len(fields) >= 4 {
 			pidIdx = 3
 		}
 		if pidIdx >= 0 && pidIdx < len(fields) {
 			if pid, e := strconv.Atoi(fields[pidIdx]); e == nil && pid > 0 {
+				pidVal = pid
 				owner = "PID " + strconv.Itoa(pid)
 			}
 		}
@@ -139,6 +145,7 @@ func portsFromNetstat() []PortInfo {
 			LocalAddr: norm,
 			UID:       -1,
 			Owner:     owner,
+			AppName:   processNameOf(pidVal),
 			Endpoint:  norm + ":" + strconv.Itoa(port),
 		})
 	}
@@ -196,6 +203,42 @@ func portsFromProc() []PortInfo {
 		_ = f.Close()
 	}
 	return out
+}
+
+// processNameOf 按 PID 取进程可执行名（v1.14.0，供手机端展示「哪个 App 在监听」）。
+//
+// 为什么不去查窗口标题/文件描述：跨平台能稳定拿到的只有「可执行名」，
+// 而对端 UI 需要的正是这类人类可读名（chrome.exe / qq.exe），够用且零依赖。
+// 任何一步失败都返回空串，由对端回落显示 Owner（PID xxx），绝不影响主链路。
+func processNameOf(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	if runtime.GOOS == "linux" {
+		// Linux：/proc/<pid>/comm 是一行短名，比解析 ps 快得多。
+		b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(b))
+	}
+	// Windows：tasklist /FI "PID eq N" /FO CSV /NH → "chrome.exe","1234",...
+	// 输出含中文表头/本地化字段，这里只取第一列并去掉引号。
+	out, err := exec.Command(
+		"tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH",
+	).Output()
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(out))
+	if line == "" || strings.HasPrefix(line, "INFO:") {
+		return ""
+	}
+	first := line
+	if i := strings.Index(line, ","); i > 0 {
+		first = line[:i]
+	}
+	return strings.Trim(first, "\" ")
 }
 
 // hexAddr 把 /proc/net 的小端十六进制地址还原成可读 IP。

@@ -809,4 +809,150 @@ void main() {
     expect(j.localAddr, '*');
     expect(j.endpoint, '*:1234');
   });
+
+  // ============================================ v1.14.0：应用名 + 图标接口
+  //
+  // 用户诉求原文：「对方可看到 APP图标 名称 列表 显示不全 IP:端口 APP包名 图标」。
+  // 三件事必须锁死：①/api/ports 带 appName；②appLabel 回落链正确；
+  // ③/api/icon 无回调时必须 404 JSON 而不是 500/空 200（对端据此回落占位图）。
+
+  test('/api/ports 每条记录都带 appName 字段（v1.14.0）', () async {
+    final j = await getJson('http://127.0.0.1:${srvA.port}/api/ports');
+    final ports = (j['ports'] as List<dynamic>);
+    expect(ports.length, 2);
+    for (final raw in ports) {
+      final m = raw as Map<String, dynamic>;
+      expect(m.containsKey('appName'), isTrue, reason: '缺 appName 字段');
+      expect(m['appName'], isA<String>());
+    }
+    // 测试用 srvA 未注入 appName（默认空串）：模型层要能吃下不抛错
+    final info = LocalPortInfo.fromJson(ports[1] as Map<String, dynamic>);
+    expect(info.appName, '');
+  });
+
+  test('/api/icon 无回调时返回 404 JSON（对端据此回落占位图标）', () async {
+    final client = HttpClient();
+    try {
+      final req = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${srvA.port}/api/icon?pkg=com.example.app'),
+      );
+      final resp = await req.close();
+      expect(resp.statusCode, 404);
+      final body = await resp.transform(utf8.decoder).join();
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      expect(j['ok'], isFalse);
+      expect(j['error'], isNotNull);
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('/api/icon 包名非法（含路径穿越）一律 404，不触达回调', () async {
+    var called = 0;
+    final srv = QtHttpServer(
+      identityOf: () => LocalIdentity(id: 'gggg7777', name: 'G', httpPort: 0),
+      ipListOf: () => const ['127.0.0.1'],
+      peerListOf: () => const [],
+      listFiles: () async => const [],
+      filePathOf: (n) => File('${tmpA.path}/shared/x'),
+      onIncomingFile: (n, s) {},
+      appIconOf: (pkg) async {
+        called++;
+        return <int>[137, 80, 78, 71];
+      },
+    );
+    expect(await srv.start(0), isTrue);
+    final client = HttpClient();
+    try {
+      for (final bad in [
+        '../../etc/passwd',
+        'com..app',
+        'a/b',
+        '',
+      ]) {
+        final req = await client.getUrl(
+          Uri.parse('http://127.0.0.1:${srv.port}/api/icon?pkg=${Uri.encodeQueryComponent(bad)}'),
+        );
+        final resp = await req.close();
+        await resp.drain<void>();
+        expect(resp.statusCode, 404, reason: '非法包名 $bad 必须被挡');
+      }
+      expect(called, 0, reason: '非法包名绝不允许触达图标回调');
+    } finally {
+      client.close(force: true);
+      await srv.stop();
+    }
+  });
+
+  test('/api/icon 注入回调后返回 PNG 二进制 + 长缓存头（v1.14.0）', () async {
+    // 造一个最小合法 PNG 头（8 字节签名 + 随意数据），只验证传输契约。
+    final png = <int>[
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+      ...List<int>.filled(64, 0x5A),
+    ];
+    var askedPkg = '';
+    final srv = QtHttpServer(
+      identityOf: () => LocalIdentity(id: 'hhhh8888', name: 'H', httpPort: 0),
+      ipListOf: () => const ['127.0.0.1'],
+      peerListOf: () => const [],
+      listFiles: () async => const [],
+      filePathOf: (n) => File('${tmpA.path}/shared/x'),
+      onIncomingFile: (n, s) {},
+      appIconOf: (pkg) async {
+        askedPkg = pkg;
+        return png;
+      },
+    );
+    expect(await srv.start(0), isTrue);
+    final client = HttpClient();
+    try {
+      final req = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${srv.port}/api/icon?pkg=com.example.wechat'),
+      );
+      final resp = await req.close();
+      expect(resp.statusCode, 200);
+      expect(resp.headers.contentType?.mimeType, 'image/png');
+      // 长缓存：对端拉一次就长期复用，避免每次重建列表都打一遍局域网。
+      expect(resp.headers.value('cache-control'), contains('max-age=86400'));
+      final got = await resp.expand((c) => c).toList();
+      expect(got, png);
+      expect(askedPkg, 'com.example.wechat');
+    } finally {
+      client.close(force: true);
+      await srv.stop();
+    }
+  });
+
+  test('appLabel 回落链：本应用 > 应用名 > 包名 > 系统 > 其他', () {
+    // 本应用优先（即便 owner/appName 都有值）
+    final own = LocalPortInfo(
+      port: 8089,
+      protocol: 'tcp',
+      own: true,
+      owner: 'com.qitongshebeihulian.abc',
+      appName: '綦桐组网',
+    );
+    expect(own.appLabel, '綦桐组网');
+    // 有应用名就用应用名（人类可读），不是包名
+    final named = LocalPortInfo(
+      port: 1234,
+      protocol: 'tcp',
+      owner: 'com.tencent.mm',
+      appName: '微信',
+    );
+    expect(named.appLabel, '微信');
+    // 没应用名回落包名
+    final pkgOnly =
+        LocalPortInfo(port: 1235, protocol: 'tcp', owner: 'com.tencent.mm');
+    expect(pkgOnly.appLabel, 'com.tencent.mm');
+    // 系统端口
+    final sys = LocalPortInfo(port: 53, protocol: 'udp', system: true);
+    expect(sys.appLabel, '系统服务');
+    // 全空兜底
+    expect(LocalPortInfo(port: 1, protocol: 'tcp').appLabel, '其他应用');
+    // kindLabel 语义不能被 appLabel 污染（归类 vs 身份）
+    expect(own.kindLabel, '本应用');
+    expect(named.kindLabel, 'com.tencent.mm');
+    expect(sys.kindLabel, '系统');
+  });
 }

@@ -1,6 +1,35 @@
 # 更新记录
 本文件记录每个对外版本的功能变化。版本号遵循 `主.次.修` 语义化版本。
 ---
+## v1.14.0 — 2026-12-22  通知栏一键退出 + 对端端口清单看清「谁在用哪个端口」
+### 一、需求出处
+真机截图反馈两条：①组网开着时只能进 App 才能停，通知栏没有出口；②对端设备详情页里端口列表既没有 App 图标、也没有应用名，只有 `ip:端口` + 包名，一眼看不出这是谁的端口。
+### 二、通知栏退出按钮（A 项）
+- `MeshForegroundService.buildNotification()` 增加 `addAction("退出组网")`：`PendingIntent.getService` 指向本服务的 `ACTION_STOP`，
+  图标用系统内置 `ic_menu_close_clear_cancel`（不引资源，任何 ROM 都在），整段包在 try/catch 里，ROM 不支持扩展 action 时静默降级、绝不让构建通知抛崩。
+- **关键设计：退出动作区分来源**。Dart 侧 `stopForegroundService()`、磁贴关闭、设置页关保活原本共用同一个 `ACTION_STOP`，
+  若不加区分，一次通知栏退出留下的标志会在下次开机自启时把刚起来的组网秒停。故新增 `EXTRA_FROM_NOTIFICATION`：
+  只有带该 extra 才置 `stopRequested = true`，其它来源一律不置。
+- 新增 `consumeStopRequest()`（读即清、天然幂等）：Dart 每 4 秒巡检一次，读到 true 才执行完整退出，不会重复触发。
+- 退出后的收尾不是「只关通知」：`MeshController.stopMesh(byUser: true)` 会停 7 个定时器（sweep/ipRefresh/probe/autoScan/blePoll/netPoll/ports）、
+  关网络监听、停 BLE、仲裁器、端口转发、中继、发现、HTTP 服务，并把所有对端标离线，才 `stopForeground` + `stopSelf`。
+- 退出后首页状态栏显示「已退出组网」并给出「开启」按钮，一键 `startMesh()` 复用 `init()` 全量重建（不清 `_inited` 逐项重启容易漏项造成静默哑故障）。
+### 三、对端端口清单三行化（B 项）
+- 每条端口从单行 `ip:端口  包名` 改为三行：**图标 + 应用名 + 协议徽标 / `ip:端口` / 包名（可折两行）**，本机端口行与对端详情页视觉统一。
+- 应用名来自对端真实身份：`LocalPorts` 用 `PackageManager` 取 `applicationInfo.loadLabel()`（新增 `AppInfo.kt`，包名 → 应用名 + 图标 + 合法性校验，
+  64 条 FIFO 缓存，避免 30 个端口每条都查一次 PackageManager），随 `/api/ports` 的 `appName` 字段下发。
+- 图标**不走清单内联**：30 个端口 × 约 3KB ≈ 90KB，会把局域网广播/清单接口打满。改为独立接口 `GET /api/icon?pkg=` 按需拉，
+  带 `Cache-Control: public, max-age=86400`，对端拉一次长期复用；取不到就回落协议色占位块（tcp/udp 语义图标），不出现空洞。
+- 包名校验按 Android 规范逐段匹配（字母开头、单点分段、段内字母数字下划线），`com..app`、`a/b`、`../../etc/passwd`、空串一律 404 且**不触达回调**。
+  （测试当场抓出初版宽松规则放过 `com..app`，已收紧；Kotlin `AppInfo.isSafePkg` 同步收紧，两端行为必须一致。）
+- `appLabel` 五级回落链：本应用 → 应用名 → owner 包名 → 系统服务 → 其他应用；`kindLabel`（归类）语义不受影响，分类统计仍按它走。
+### 四、Windows 端同步
+- `PortInfo` 增 `appName`：Windows 走 `tasklist /FI "PID eq N" /FO CSV /NH` 取首列去引号，Linux 读 `/proc/<pid>/comm`，
+  失败一律返回空串（不拖累主链路，由对端回落显示 owner）。
+### 五、验证
+- `flutter test` **58/58 全绿**（新增 5 条：`appName` 字段、`/api/icon` 无回调 404、4 类非法包名不触达回调、注入回调后 PNG + 长缓存头、`appLabel` 五级回落链）。
+- `flutter analyze` 0 error（32 条均为历史 info）；`go vet ./...` 通过；`go test ./...` `ok qtlink-win`。
+- 真机验证：通知栏点「退出组网」→ 组网确实停、通知消失、首页显示已退出；点「开启」→ 全量恢复；对端详情页显示图标与应用名。
 ## v1.13.0 — 2026-12-20  端口清单改为 Shizuku 授权读取 + 来源标注（修 v1.12.0 空表）
 
 ### 一、v1.12.0 的空表是必然的：SELinux 直接拒绝

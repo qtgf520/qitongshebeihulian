@@ -3,6 +3,11 @@
 
     <!-- 网络：局域网 HTTP 服务 + UDP 广播发现 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- v1.14.0：端口清单要展示「哪个 App 在监听」的应用名与图标。
+         Android 11+ 的包可见性会过滤 PackageManager 查询结果（实测只查得到自己），
+         本 App 是局域网工具、需展示任意监听 App 的身份，故此声明。 -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />

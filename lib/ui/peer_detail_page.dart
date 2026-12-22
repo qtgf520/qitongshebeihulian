@@ -290,75 +290,221 @@ class _PeerDetailPageState extends State<PeerDetailPage> {
   Widget _portRow(LocalPortInfo port, Peer peer) {
     final host = peer.ip.isNotEmpty ? peer.ip : peer.meshIp;
     final ep = host.isNotEmpty ? '$host:${port.port}' : port.endpoint;
+    return _PeerPortTile(
+      port: port,
+      endpoint: ep,
+      host: host,
+      peerHttpPort: peer.port,
+      onCopy: () => _copyText(ep, ep),
+      onOpen: () => _openInBrowser(port.urlFor(host)),
+    );
+  }
+}
+
+/// 单条对端端口（v1.14.0）。
+///
+/// 用户诉求原文：「对方可看到 APP图标 名称 列表 显示不全 IP:端口 APP包名 图标」，
+/// 所以这里把原来的单行（协议 + ip:port + 被省略号截断的 10px 归属）改成三行：
+/// 第一行 图标 + 应用名 + 协议徽标，第二行 ip:端口（等宽），第三行包名（可换行）。
+///
+/// 为什么要做成 StatefulWidget：图标要走网络按需拉（GET 对端 /api/icon），
+/// 拉取是异步的，必须各自持有状态，否则整页 setState 会让 30 行一起重建。
+class _PeerPortTile extends StatefulWidget {
+  const _PeerPortTile({
+    required this.port,
+    required this.endpoint,
+    required this.host,
+    required this.peerHttpPort,
+    required this.onCopy,
+    required this.onOpen,
+  });
+
+  final LocalPortInfo port;
+  final String endpoint;
+  final String host;
+
+  /// 对端 HTTP 服务端口（用于拉图标），不是本条端口。
+  final int peerHttpPort;
+  final VoidCallback onCopy;
+  final VoidCallback onOpen;
+
+  @override
+  State<_PeerPortTile> createState() => _PeerPortTileState();
+}
+
+class _PeerPortTileState extends State<_PeerPortTile> {
+  final MeshController c = MeshController.instance;
+
+  /// 图标 PNG 字节；null = 还没有/拿不到（渲染占位图标）。
+  Uint8List? _icon;
+  bool _asked = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadIcon();
+  }
+
+  Future<void> _loadIcon() async {
+    if (_asked) return;
+    _asked = true;
+    final pkg = widget.port.owner;
+    // 本应用端口用本地图标语义即可，不必走网络（owner 为空也一样）。
+    if (pkg.isEmpty) return;
+    List<int>? bytes;
+    try {
+      bytes = await c.remoteIconByPkg(widget.host, widget.peerHttpPort, pkg);
+    } catch (_) {
+      bytes = null;
+    }
+    if (!mounted || bytes == null || bytes.isEmpty) return;
+    setState(() => _icon = Uint8List.fromList(bytes!));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.port;
+    final udp = p.protocol == 'udp';
+    final accent = udp ? QtColors.warning : QtColors.cyan;
     return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: InkWell(
-        onTap: () => _copyText(ep, ep),
+        onTap: widget.onCopy,
         borderRadius: BorderRadius.circular(8),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          padding: const EdgeInsets.fromLTRB(10, 9, 6, 9),
           decoration: BoxDecoration(
             color: QtColors.surfaceAlt,
             borderRadius: BorderRadius.circular(8),
           ),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: port.protocol == 'udp'
-                      ? QtColors.warning.withValues(alpha: 0.18)
-                      : QtColors.cyan.withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(5),
-                ),
-                child: Text(
-                  port.protocol.toUpperCase(),
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    color: port.protocol == 'udp'
-                        ? QtColors.warning
-                        : QtColors.cyan,
-                  ),
+              // 应用图标：拉到就显示真实图标，否则用协议色占位块。
+              ClipRRect(
+                borderRadius: BorderRadius.circular(7),
+                child: SizedBox(
+                  width: 34,
+                  height: 34,
+                  child: _icon != null
+                      ? Image.memory(
+                          _icon!,
+                          width: 34,
+                          height: 34,
+                          fit: BoxFit.cover,
+                          gaplessPlayback: true,
+                          errorBuilder: (_, _, _) => _iconPlaceholder(accent, udp),
+                        )
+                      : _iconPlaceholder(accent, udp),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 9),
+              // 文本区：三行分别给 应用名 / ip:端口 / 包名，绝不互相挤到省略。
               Expanded(
-                child: GestureDetector(
-                  onLongPress: () => _copyText(ep, ep),
-                  child: Text(
-                    ep,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontFamily: 'monospace',
-                      fontWeight: FontWeight.w600,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            p.appLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: QtColors.text,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding:
+                              const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: accent.withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            p.protocol.toUpperCase(),
+                            style: TextStyle(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w700,
+                              color: accent,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
+                    const SizedBox(height: 3),
+                    Text(
+                      widget.endpoint,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w600,
+                        color: QtColors.cyan,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    // 包名完整展示（允许折两行），不再被截断成看不懂的半截。
+                    Text(
+                      p.owner.isEmpty ? '归属未知（未授权 Shizuku 时读不到 uid→包名）' : p.owner,
+                      maxLines: 2,
+                      softWrap: true,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        height: 1.3,
+                        color: QtColors.textMuted,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 6),
-              Text(
-                port.kindLabel,
-                style:
-                    const TextStyle(fontSize: 10, color: QtColors.textMuted),
-                overflow: TextOverflow.ellipsis,
-              ),
-              const SizedBox(width: 6),
-              IconButton(
-                iconSize: 15,
-                icon: const Icon(Icons.copy, color: QtColors.textMuted),
-                onPressed: () => _copyText(ep, ep),
-                tooltip: '复制 $ep',
-              ),
-              IconButton(
-                iconSize: 15,
-                icon: const Icon(Icons.open_in_new, color: QtColors.cyan),
-                onPressed: () => _openInBrowser(port.urlFor(host)),
-                tooltip: '浏览器打开',
+              // 操作按钮竖排，避免和文本抢宽度。
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    iconSize: 16,
+                    padding: const EdgeInsets.all(4),
+                    constraints: const BoxConstraints(),
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.copy, color: QtColors.textMuted),
+                    onPressed: widget.onCopy,
+                    tooltip: '复制 ${widget.endpoint}',
+                  ),
+                  const SizedBox(height: 2),
+                  IconButton(
+                    iconSize: 16,
+                    padding: const EdgeInsets.all(4),
+                    constraints: const BoxConstraints(),
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.open_in_new, color: QtColors.cyan),
+                    onPressed: widget.onOpen,
+                    tooltip: '浏览器打开',
+                  ),
+                ],
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  /// 图标占位：协议色底 + UDP/TCP 语义小图标。
+  Widget _iconPlaceholder(Color accent, bool udp) {
+    return Container(
+      color: accent.withValues(alpha: 0.16),
+      child: Icon(
+        udp ? Icons.wifi_tethering : Icons.dns_outlined,
+        size: 18,
+        color: accent,
       ),
     );
   }

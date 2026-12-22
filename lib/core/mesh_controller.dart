@@ -135,6 +135,8 @@ class MeshController extends ChangeNotifier {
     portsOf: () => _localPorts,
     // v1.13.0：清单来源一并对外，对端才能区分「全量」与「降级清单」。
     portsSourceOf: () => _portsSource,
+    // v1.14.0：应用图标按需下发（GET /api/icon?pkg=），对端展示「哪个 App 在听」。
+    appIconOf: (pkg) => _native.appIcon(pkg),
   );
 
   late final DiscoveryService _discovery = DiscoveryService(
@@ -144,7 +146,7 @@ class MeshController extends ChangeNotifier {
     portCountOf: () => _localPorts.length,
   );
 
-  static const String appVersion = '1.13.0';
+  static const String appVersion = '1.14.0';
 
   LocalStore get store => LocalStore.instance;
 
@@ -193,6 +195,15 @@ class MeshController extends ChangeNotifier {
 
   /// 蓝牙通道是否已经拉起。
   bool _bleUp = false;
+
+  /// v1.14.0：用户主动退出组网进行中（防重入：巡检每 4 秒，退出流程要几百毫秒）。
+  bool _stoppingByUser = false;
+
+  /// v1.14.0：是否被用户主动退出（true 时 UI 显示「已退出」，不再显示错误态）。
+  bool _userStopped = false;
+
+  /// 用户是否主动退出过组网（供 UI 区分「退出」与「故障」）。
+  bool get userStopped => _userStopped;
 
   /// 蓝牙能力状态（供 UI 展示诊断：不支持 / 无权限 / 已开启）。
   String _bleNote = '';
@@ -393,6 +404,63 @@ class MeshController extends ChangeNotifier {
         return LocalPortsSnapshot(ports: hit.ports, source: hit.source);
       }
       return LocalPortsSnapshot(ports: const <LocalPortInfo>[], source: 'none');
+    }
+  }
+
+  /// 对端应用图标缓存：`host|port|pkg` → PNG 字节（null = 拉过但拿不到）。
+  /// v1.14.0：图标按需拉（GET 对端 /api/icon?pkg=），避免 /api/ports 变大。
+  final Map<String, List<int>?> _peerIcons = <String, List<int>?>{};
+
+  /// 拉对端某包名的应用图标（PNG 字节），命中缓存直接返回。
+  Future<List<int>?> remoteIcon(Peer peer, String pkg) {
+    final host = peer.ip.isNotEmpty ? peer.ip : peer.meshIp;
+    return remoteIconByHost(host, peer.port, pkg);
+  }
+
+  /// 便捷重载：直接用「宿主地址 + 对端 HTTP 端口 + 包名」拉图标。
+  ///
+  /// 注意第二个参数是对端的 **HTTP 服务端口**（`Peer.port`），
+  /// 不是端口条目里那个「被监听的端口」——两者完全不同，混用会一律 404。
+  Future<List<int>?> remoteIconByPkg(String host, int peerHttpPort, String pkg) =>
+      remoteIconByHost(host, peerHttpPort, pkg);
+
+  /// 拉对端某包名的应用图标（PNG 字节），命中缓存直接返回。
+  ///
+  /// 失败返回 null（调用方用占位图标兜底），不抛异常、不阻塞 UI。
+  Future<List<int>?> remoteIconByHost(String host, int port, String pkg) async {
+    if (pkg.isEmpty || host.isEmpty || port <= 0) return null;
+    final key = '$host|$port|$pkg';
+    if (_peerIcons.containsKey(key)) return _peerIcons[key];
+    try {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+      try {
+        final uri = Uri.parse(
+            'http://$host:$port/api/icon?pkg=${Uri.encodeQueryComponent(pkg)}');
+        final req = await client.getUrl(uri).timeout(const Duration(seconds: 3));
+        final resp = await req.close().timeout(const Duration(seconds: 3));
+        if (resp.statusCode != HttpStatus.ok) {
+          await resp.drain<void>();
+          _peerIcons[key] = null;
+          return null;
+        }
+        final chunks = <int>[];
+        await for (final c in resp.timeout(const Duration(seconds: 4))) {
+          chunks.addAll(c);
+          // 防御：单个图标不应超过 256KB，超了直接放弃避免内存被对端打爆。
+          if (chunks.length > 256 * 1024) {
+            _peerIcons[key] = null;
+            return null;
+          }
+        }
+        final out = chunks.isEmpty ? null : chunks;
+        _peerIcons[key] = out;
+        return out;
+      } finally {
+        client.close(force: true);
+      }
+    } catch (_) {
+      _peerIcons[key] = null;
+      return null;
     }
   }
 
@@ -937,6 +1005,30 @@ class MeshController extends ChangeNotifier {
     if (changed) _notify();
     // 每 4 秒的巡检顺带同步通知栏文案（内部已节流 3 秒 + 内容去重）。
     unawaited(_syncNotification());
+    // v1.14.0：同一拍巡检消费「用户在通知栏点了退出组网」（读即清，幂等）。
+    unawaited(_pollUserStopRequest());
+  }
+
+  /// 消费通知栏「退出组网」请求（v1.14.0）。
+  ///
+  /// 为什么需要它：通知 action 只能停原生前台服务，HTTP/UDP/心跳跑在 Dart
+  /// isolate 里，UI 引擎存活时不会随服务销毁。原生侧置一次性标志，这里轮询取走
+  /// 并真正停掉组网引擎，避免「通知没了但端口还在监听」的错位状态。
+  Future<void> _pollUserStopRequest() async {
+    if (!_inited || _stoppingByUser) return;
+    bool req;
+    try {
+      req = await _native.consumeStopRequest();
+    } catch (_) {
+      return;
+    }
+    if (!req) return;
+    _stoppingByUser = true;
+    try {
+      await stopMesh(byUser: true);
+    } finally {
+      _stoppingByUser = false;
+    }
   }
 
   // ------------------------------------------------------- 共享网络策略（v1.6.0）
@@ -1978,6 +2070,82 @@ class MeshController extends ChangeNotifier {
   void clearError() {
     _lastError = null;
     _notify();
+  }
+
+  /// 停止组网（v1.14.0：通知栏「退出组网」按钮的落地点）。
+  ///
+  /// 为什么不能只停前台服务：HTTP/UDP 监听、心跳、中继、端口转发都跑在 Dart
+  /// isolate 里，UI 引擎存活时（用户开着界面点通知）isolate 不会销毁。
+  /// 这里把 Dart 侧引擎一并收口，并把状态标成「已退出」而不是「故障」，
+  /// 避免 UI 反复提示「服务已失效，正在自动恢复」把用户拉回在线。
+  ///
+  /// [byUser] 为 true 时代表用户主动退出：不自动重启、非 Android 也走同一路径。
+  Future<void> stopMesh({bool byUser = true}) async {
+    _stoppingByUser = true;
+    try {
+      if (byUser) {
+        _userStopped = true;
+        _statusText = '已退出组网（点上方开关可重新开启）';
+      }
+      // 1) 定时器全停：否则 4s/6s/15s 巡检会继续探活、继续推送通知。
+      _sweepTimer?.cancel();
+      _sweepTimer = null;
+      _ipRefreshTimer?.cancel();
+      _ipRefreshTimer = null;
+      _probeTimer?.cancel();
+      _probeTimer = null;
+      _autoScanTimer?.cancel();
+      _autoScanTimer = null;
+      _blePollTimer?.cancel();
+      _blePollTimer = null;
+      _netPollTimer?.cancel();
+      _netPollTimer = null;
+      _portsTimer?.cancel();
+      _portsTimer = null;
+      // 2) 组网引擎收口：先停对外服务，再停发现与附带能力。
+      try {
+        await _native.networkWatchStop();
+      } catch (_) {}
+      if (_bleUp) {
+        _bleUp = false;
+        try {
+          await _native.bleStop();
+        } catch (_) {}
+      }
+      arbiter.stop();
+      try {
+        await _forwarder.stopAll();
+      } catch (_) {}
+      try {
+        await _relay.stop();
+      } catch (_) {}
+      try {
+        await _discovery.stop();
+      } catch (_) {}
+      try {
+        await _http.stop();
+      } catch (_) {}
+      // 3) 在线设备全部标离线，UI 不留在「在线」假象里。
+      for (var i = 0; i < _peers.length; i++) {
+        if (_peers[i].online) {
+          _peers[i] = _peers[i].copyWith(online: false, failCount: 0);
+        }
+      }
+      _notify();
+    } finally {
+      _stoppingByUser = false;
+    }
+  }
+
+  /// 重新开启组网（用户退出后再次开启，复用 init 的全套恢复逻辑）。
+  ///
+  /// 为什么走「重置 + init」而不是逐项 start：退出时停了 6 个定时器、4 个引擎、
+  /// 网络监听，逐项重启漏一个就是静默哑故障。清 _inited 重跑 init 最不容易出错。
+  Future<void> startMesh() async {
+    if (_stoppingByUser) return;
+    _userStopped = false;
+    _inited = false;
+    await init();
   }
 
   /// 重启全部服务（设置页「重启服务」）。

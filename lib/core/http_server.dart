@@ -29,6 +29,7 @@ class QtHttpServer {
     this.onOpenShared,
     this.portsOf,
     this.portsSourceOf,
+    this.appIconOf,
   });
 
   static const protocolRev = 1;
@@ -76,6 +77,13 @@ class QtHttpServer {
   /// `own` 为「未获 Shizuku 授权、只有本应用端口」。对端据此区分
   /// 「对方机器上确实只有这些」和「对方还没授权所以只上报了自己」。
   final String Function()? portsSourceOf;
+
+  /// v1.14.0：包名 → 应用图标 PNG 字节（供 `GET /api/icon?pkg=` 按需取）。
+  ///
+  /// 为什么不放进 /api/ports 的 JSON：30 个端口 × 每个图标 3KB ≈ 90KB，
+  /// 每 30 秒刷新一次会把局域网打满；图标走独立接口 + 客户端内存缓存。
+  /// 回调缺失（非 Android / 单元测试）时接口返回 404，契约不缩水。
+  final Future<List<int>?> Function(String pkg)? appIconOf;
 
   final String version;
 
@@ -170,6 +178,8 @@ class QtHttpServer {
           return await _peers(req);
         case '/api/ports':
           return await _ports(req);
+        case '/api/icon':
+          return await _appIcon(req);
         default:
           return await _json(req, {'ok': false, 'error': 'not found'}, 404);
       }
@@ -259,6 +269,8 @@ class QtHttpServer {
               'own': p.own,
               'system': p.system,
               'owner': p.owner,
+              // v1.14.0：应用显示名（对端展示「哪个 App 在监听」）
+              'appName': p.appName,
               'endpoint': p.endpoint,
             })
         .toList(growable: false);
@@ -278,6 +290,39 @@ class QtHttpServer {
       'full': _portsFull(),
       'ports': ports,
     });
+  }
+
+  /// 应用图标（v1.14.0）：`GET /api/icon?pkg=com.foo.bar` → PNG 二进制。
+  ///
+  /// 安全校验：包名按 Android 规范逐段匹配（字母开头、段间单点分段、段内
+  /// `[A-Za-z0-9_]`），长度 ≤ 128；`com..app`、`a/b`、`../../etc/passwd`
+  /// 这类畸形/穿越串一律挡掉。未注入回调或取不到图标返回 404 JSON，绝不抛 500。
+  /// 长缓存头（`max-age=86400`）让对端拉一次就长期复用。
+  static final RegExp _pkgRe =
+      RegExp(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$');
+
+  Future<void> _appIcon(HttpRequest req) async {
+    final pkg = (req.uri.queryParameters['pkg'] ?? '').trim();
+    final safe =
+        pkg.isNotEmpty && pkg.length <= 128 && _pkgRe.hasMatch(pkg);
+    if (!safe || appIconOf == null) {
+      return _json(req, {'ok': false, 'error': 'icon unavailable'}, 404);
+    }
+    List<int>? bytes;
+    try {
+      bytes = await appIconOf!(pkg);
+    } catch (_) {
+      bytes = null;
+    }
+    if (bytes == null || bytes.isEmpty) {
+      return _json(req, {'ok': false, 'error': 'icon not found'}, 404);
+    }
+    req.response.statusCode = 200;
+    req.response.headers.set('Content-Type', 'image/png');
+    req.response.headers.set('Cache-Control', 'public, max-age=86400');
+    req.response.headers.contentLength = bytes.length;
+    req.response.add(bytes);
+    await req.response.close();
   }
 
   /// 内置 Web 控制台（v1.8.0）。

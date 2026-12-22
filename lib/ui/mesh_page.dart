@@ -71,6 +71,9 @@ class _MeshPageState extends State<MeshPage> {
 
   Widget _statusBar() {
     final ok = c.httpRunning;
+    // v1.14.0：用户主动退出后状态栏必须给「重新开启」入口，
+    // 否则从通知栏退出后回到 App 只能看到一片「已停止」，无从恢复。
+    final stoppedByUser = c.userStopped && !ok;
     return Container(
       margin: const EdgeInsets.only(top: 4),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
@@ -93,6 +96,21 @@ class _MeshPageState extends State<MeshPage> {
               style: const TextStyle(fontSize: 13, color: QtColors.text),
             ),
           ),
+          if (stoppedByUser)
+            TextButton.icon(
+              onPressed: () async {
+                await c.startMesh();
+                await c.native.startForegroundService();
+                await _toast('组网已重新开启');
+              },
+              icon: const Icon(Icons.play_arrow, size: 16),
+              label: const Text('开启'),
+              style: TextButton.styleFrom(
+                foregroundColor: QtColors.cyan,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                visualDensity: VisualDensity.compact,
+              ),
+            ),
         ],
       ),
     );
@@ -366,10 +384,16 @@ const SizedBox(height: 4),
     );
   }
 
-  /// 单行本机端口：协议标签 + 端口 + 地址 + 归属 + 复制/打开。
+  /// 本机端口行（v1.14.0 与对端详情页统一为三行式）。
+  ///
+  /// 与对端页保持一致的信息层级：应用名 / ip:端口 / 包名，
+  /// 本机不需要拉图标（自己包名直接查本地，走 NativeBridge.appIcon 也行，
+  /// 但本机列表 30 条逐条解码 PNG 会拖慢首帧，改为协议色占位 + 应用名区分）。
   Widget _portRow(LocalPortInfo p) {
     final host = c.ips.isEmpty ? '' : c.ips.first.address;
     final ep = host.isEmpty ? p.endpoint : '$host:${p.port}';
+    final udp = p.protocol == 'udp';
+    final accent = udp ? QtColors.warning : QtColors.cyan;
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: InkWell(
@@ -379,55 +403,98 @@ const SizedBox(height: 4),
         },
         borderRadius: BorderRadius.circular(8),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          padding: const EdgeInsets.fromLTRB(9, 8, 4, 8),
           decoration: BoxDecoration(
             color: QtColors.surfaceAlt,
             borderRadius: BorderRadius.circular(8),
           ),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                width: 30,
+                height: 30,
                 decoration: BoxDecoration(
-                  color: p.protocol == 'udp'
-                      ? QtColors.warning.withValues(alpha: 0.18)
-                      : QtColors.cyan.withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(4),
+                  color: accent.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(6),
                 ),
-                child: Text(
-                  p.protocol.toUpperCase(),
-                  style: TextStyle(
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.w700,
-                    color: p.protocol == 'udp' ? QtColors.warning : QtColors.cyan,
-                  ),
+                child: Icon(
+                  udp ? Icons.wifi_tethering : Icons.dns_outlined,
+                  size: 16,
+                  color: accent,
                 ),
               ),
-              const SizedBox(width: 7),
+              const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  ep,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontFamily: 'monospace',
-                    fontWeight: FontWeight.w600,
-                  ),
-                  overflow: TextOverflow.ellipsis,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            p.appLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: accent.withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            p.protocol.toUpperCase(),
+                            style: TextStyle(
+                              fontSize: 9,
+                              fontWeight: FontWeight.w700,
+                              color: accent,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      ep,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w600,
+                        color: QtColors.cyan,
+                      ),
+                    ),
+                    if (p.owner.isNotEmpty) ...[
+                      const SizedBox(height: 1),
+                      Text(
+                        p.owner,
+                        maxLines: 2,
+                        softWrap: true,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 10,
+                          height: 1.3,
+                          color: QtColors.textMuted,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-              const SizedBox(width: 4),
-              Flexible(
-                child: Text(
-                  p.kindLabel,
-                  style: const TextStyle(fontSize: 10, color: QtColors.textMuted),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              const SizedBox(width: 4),
               IconButton(
-                iconSize: 14,
+                iconSize: 15,
                 padding: const EdgeInsets.all(4),
                 constraints: const BoxConstraints(),
+                visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.copy, color: QtColors.textMuted),
                 onPressed: () async {
                   await Clipboard.setData(ClipboardData(text: ep));
@@ -435,9 +502,10 @@ const SizedBox(height: 4),
                 },
               ),
               IconButton(
-                iconSize: 14,
+                iconSize: 15,
                 padding: const EdgeInsets.all(4),
                 constraints: const BoxConstraints(),
+                visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.open_in_new, color: QtColors.cyan),
                 onPressed: () async {
                   final url = p.urlFor(host.isEmpty ? '127.0.0.1' : host);

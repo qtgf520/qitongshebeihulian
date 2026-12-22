@@ -453,7 +453,8 @@ files 我的手机                        # 看对端有什么
 | `GET /` | Web 预览页 |
 | `GET /api/ping` | `{ok:true, rev:1}` — 前台探活用 |
 | `GET /api/info` | `{id,name,port,platform,ips,version,rev,uptime,ports,portsSource,portsFull}`（v1.12.0 起带本机端口摘要，v1.13.0 起带来源与是否全量） |
-| `GET /api/ports` | v1.12.0 新增 / v1.13.0 加来源：`{ok,count,source,full,ports:[{port,protocol,localAddr,uid,own,system,owner,endpoint}]}` — `source` 为 `direct`/`shizuku`/`desktop` 时是系统全量，`own`/`none`/`unknown` 为降级（只有本应用端口或没取到） |
+| `GET /api/ports` | v1.12.0 新增 / v1.13.0 加来源 / v1.14.0 加 `appName`：`{ok,count,source,full,ports:[{port,protocol,localAddr,uid,own,system,owner,appName,endpoint}]}` — `source` 为 `direct`/`shizuku`/`desktop` 时是系统全量，`own`/`none`/`unknown` 为降级（只有本应用端口或没取到）；`appName` 是对方 App 的人类可读名（取不到为空串，由对端回落 owner） |
+| `GET /api/icon?pkg=` | v1.14.0 新增：应用图标按需拉取。成功 200 + `image/png` + `Cache-Control: public, max-age=86400`；包名缺失/非法（`com..app`、`a/b`、路径穿越、空串、>128 字符）或取不到图标一律 404 JSON `{ok:false,error:'icon unavailable'\|'icon not found'}`，非法包名不触达图标回调。不内联进 `/api/ports` 是因为 30 个端口 × 约 3KB ≈ 90KB 会把清单打满 |
 | `GET /api/files` | `{files:[{name,size,modified}]}` |
 | `GET /api/download?name=` | 二进制流，中文名走 RFC5987 `filename*=UTF-8''` |
 | `POST /api/upload?name=` | 收原始字节流（非 multipart）；v1.4.0 起支持 `offset` + `x-qtlink-total` 断点续传 |

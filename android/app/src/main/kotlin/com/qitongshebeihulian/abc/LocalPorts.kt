@@ -2,9 +2,14 @@ package com.qitongshebeihulian.abc
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.Process
+import android.util.Base64
 import android.util.Log
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 /**
@@ -45,6 +50,7 @@ object LocalPorts {
         val own: Boolean, // 是否本 App 的端口
         val system: Boolean, // 是否系统 uid（< 10000）
         val owner: String, // 应用包名（由 uid 反查；未知为空）
+        val appName: String = "", // v1.14.0：应用显示名（对端 UI 直接展示）
     )
 
     /**
@@ -170,7 +176,8 @@ object LocalPorts {
                         remoteMap!![p.uid] ?: ""
                     }
                 }
-                p.copy(owner = owner)
+                // v1.14.0：补应用显示名（对端 UI 直接展示；取不到就空串，回落包名）
+                p.copy(owner = owner, appName = AppInfo.labelOf(ctx, owner))
             }
             .sortedWith(compareBy({ it.protocol }, { it.port }))
     }

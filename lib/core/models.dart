@@ -313,6 +313,7 @@ class LocalPortInfo {
     this.own = false,
     this.system = false,
     this.owner = '',
+    this.appName = '',
     this.endpoint = '',
   });
 
@@ -335,6 +336,9 @@ class LocalPortInfo {
   /// 归属应用包名（uid 反查，可能为空）。
   final String owner;
 
+  /// v1.14.0：归属应用的显示名（对端给的人类可读名，可能为空——回落包名）。
+  final String appName;
+
   /// 服务端给的 `addr:port`（无则按 localAddr/port 拼）。
   final String endpoint;
 
@@ -352,6 +356,18 @@ class LocalPortInfo {
     return '其他应用';
   }
 
+  /// v1.14.0：归属应用的人类可读名（优先应用名，其次包名，最后兜底文案）。
+  ///
+  /// 为什么与 kindLabel 分开：kindLabel 是「归类」语义（本应用/系统/其他应用），
+  /// 对端详情页要展示的是真实 App 身份（微信 / QQ / 綦桐网关），两者不能混。
+  String get appLabel {
+    if (own) return '綦桐组网';
+    if (appName.isNotEmpty) return appName;
+    if (owner.isNotEmpty) return owner;
+    if (system) return '系统服务';
+    return '其他应用';
+  }
+
   factory LocalPortInfo.fromJson(Map<String, dynamic> json) {
     final addr = (json['localAddr'] ?? '*').toString();
     final port = int.tryParse('${json['port']}') ?? 0;
@@ -363,6 +379,7 @@ class LocalPortInfo {
       own: json['own'] == true,
       system: json['system'] == true,
       owner: (json['owner'] ?? '').toString(),
+      appName: (json['appName'] ?? '').toString(),
       endpoint: (json['endpoint'] ?? '').toString().isEmpty
           ? '$addr:$port'
           : (json['endpoint'] ?? '').toString(),

@@ -635,6 +635,23 @@ UI 引擎：FlutterActivity 默认引擎 + 通道 .../native（main isolate）
 - **Kotlin 块注释可嵌套**：KDoc 里写 `/proc/net/*` 会新开一层嵌套注释 → `Syntax error: Unclosed comment`，
   并连带整个 `object LocalPorts` 解析失败（报一串 `Unresolved reference 'LocalPorts'`）。注释里禁止出现斜杠＋星号组合。
 - **`String` 没有 `forEachLine`**（只有 `File`/`BufferedReader` 版），用 `lineSequence().forEach {}`。
+## v1.14.0 追加：通知栏退出 + 应用身份识别（2026-12-22）
+### 18.1 通知栏退出按钮（含防「误停」设计）
+- `MeshForegroundService.buildNotification()` 里 `addAction`，`PendingIntent.getService(ctx, 1, Intent(action=ACTION_STOP).putExtra(EXTRA_FROM_NOTIFICATION, true), FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE)`；图标用 `android.R.drawable.ic_menu_close_clear_cancel`，整段 try/catch。
+- **铁律：`ACTION_STOP` 只能由带 extra 的来源置 `stopRequested`**。`stopForegroundService()`/磁贴/设置页共用同一 action，不区分来源必现「用户刚开组网被上次退出残留标志秒停」。
+- `consumeStopRequest()` 读即清：Dart 每 4 秒（挂在 `_sweepPeers`）巡检一次，天然幂等。
+- 通道方法 `"consumeStopRequest"` 必须在 `MainActivity` 与 `MeshBackgroundEngine` **双份注册**（UI 引擎与后台引擎互斥存活，缺一边就会出现「某些启动路径下退出按钮无效」）。
+- 退出收尾清单（`stopMesh(byUser:true)`）：7 个定时器 + `networkWatchStop` + `bleStop`（若 `_bleUp`）+ `arbiter.stop` + `_forwarder.stopAll` + `_relay.stop` + `_discovery.stop` + `_http.stop` + peers 标离线 + `_notify`。少停任一项都会留后台线程/端口占用，下次开启抢不到端口。
+- 恢复走 `startMesh()`：`_userStopped=false; _inited=false; await init()`，靠 `init()` 全量重建，不逐项重启。
+### 18.2 应用图标与名称
+- 数据面 `AppInfo.kt`：`label(pkg)`（`PackageManager` + 64 条 FIFO 缓存）、`iconPng(pkg)`（`Drawable` → 位图 → PNG，超 256KB 放弃）、`isSafePkg(pkg)`（逐段校验）。
+- `isSafePkg` 与 Dart 侧 `_pkgRe` 必须同规则：字母开头、单点分段、段内字母数字下划线、≤128。**只校验允许字符集合而不做分段校验会放过 `com..app`**（v1.14.0 测试当场抓出）。
+- 图标走独立接口不内联：`GET /api/icon?pkg=`，对端 Dart 侧 `remoteIconByPkg(host, peerHttpPort, pkg)` 按需拉 + 内存记忆化（含失败结果）。
+  **第二个参数必须是对端 HTTP 端口（`peerHttpPort`），不是端口条目的监听端口**，否则一律 404。
+- `appLabel` 五级回落：本应用 → `appName` → `owner` → 系统服务 → 其他应用；`kindLabel`（归类）保持独立语义，不可混用。
+### 18.3 验证判据
+- `flutter test` 58/58；新增 5 条覆盖 `appName`、`/api/icon` 404 与非法包名不触达回调、PNG + 长缓存头、`appLabel` 回落链。
+- 真机：通知栏「退出组网」→ 停得干净（无残留通知/端口）；首页「开启」→ 全量恢复；对端详情页每行显示图标 + 应用名 + `ip:端口` + 包名。
 ## 变更记录追加
 - 2026-12-20：v1.12.0 交付。端口清单互通（自动获取本机端口 + 对端可看/复制/打开 + 单设备详情页 + Shizuku 引导）。备份 `/root/backup_ws/backup_20261220_1054_v1120_pre/src.tar.gz`。
 - 2026-12-20：v1.13.0 交付。端口清单改为「直读 → Shizuku 授权 → 降级」三级 + 来源标注（`source/full`、`portsSource/portsFull`）+ 首页授权引导 + 对端详情页来源展示；修 IPv6 地址解码与包可见性导致的归属空白。备份 `/root/backup_ws/backup_20261220_1420_v1130/src.tar.gz`（定稿前）、`backup_20261220_1830_v1130_final/src.tar.gz`（终结存档）。commit 6d516ce / tag v1.13.0 / Release id 490289140（三资产 apk 31,508,529 + exe 6,026,240 + src 7,696,550）。
