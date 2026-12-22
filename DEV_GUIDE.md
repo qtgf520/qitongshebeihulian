@@ -652,6 +652,14 @@ UI 引擎：FlutterActivity 默认引擎 + 通道 .../native（main isolate）
 ### 18.3 验证判据
 - `flutter test` 58/58；新增 5 条覆盖 `appName`、`/api/icon` 404 与非法包名不触达回调、PNG + 长缓存头、`appLabel` 回落链。
 - 真机：通知栏「退出组网」→ 停得干净（无残留通知/端口）；首页「开启」→ 全量恢复；对端详情页每行显示图标 + 应用名 + `ip:端口` + 包名。
+### 18.4 v1.14.0 编译踩坑（必读）
+- **proot 环境 AOT 快照器 OOM**：`Dart snapshot generator failed with exit code -6` / `double free or corruption (!prev)`，连崩三次。根因是 11G 内存机器 Swap 已吃 5.7G、可用仅 2.9G，`gen_snapshot` 抢不到内存。
+  解法：`kill -9` 残留 GradleDaemon → 把 `android/gradle.properties` 的 `org.gradle.jvmargs` 降到 `-Xmx1024m -XX:MaxMetaspaceSize=384m -XX:ReservedCodeCacheSize=128m`、`org.gradle.parallel=false`，给快照器让出内存后一次成功。**打不出包先看 `free -m`，别怀疑代码。**
+- **`/data/local/tmp` 从 proot 不可写**（Permission denied），`super_admin:shell` 也读不到工作区路径。装 APK 走：proot `cp` 到 `/storage/emulated/0/Download/...` → shell `cp` 到 `/data/local/tmp/` → `pm install -r`。
+- **服务未导出是正确设计**（`Error: Requires permission not exported`），不能用 `am start-foreground-service` 模拟通知点击，必须走 `input tap` 点真实通知栏按钮。
+- 通知栏按钮默认折叠，需先点该通知右侧 `android:id/expand_button`（`content-desc="展开"`）才出现 `android:id/action0`。
+- **禁止用 sed 脱敏 git remote**：token 在 URL 用户名位置（`https://x-access-token:<TOKEN>@host`），按斜杠切的 `s|(https://[^/]*).*|\1|` 根本匹配不到，会把令牌直接打进日志。要脱敏只截 `@` 往后，或干脆不看 remote。
 ## 变更记录追加
 - 2026-12-20：v1.12.0 交付。端口清单互通（自动获取本机端口 + 对端可看/复制/打开 + 单设备详情页 + Shizuku 引导）。备份 `/root/backup_ws/backup_20261220_1054_v1120_pre/src.tar.gz`。
 - 2026-12-20：v1.13.0 交付。端口清单改为「直读 → Shizuku 授权 → 降级」三级 + 来源标注（`source/full`、`portsSource/portsFull`）+ 首页授权引导 + 对端详情页来源展示；修 IPv6 地址解码与包可见性导致的归属空白。备份 `/root/backup_ws/backup_20261220_1420_v1130/src.tar.gz`（定稿前）、`backup_20261220_1830_v1130_final/src.tar.gz`（终结存档）。commit 6d516ce / tag v1.13.0 / Release id 490289140（三资产 apk 31,508,529 + exe 6,026,240 + src 7,696,550）。
+- 2026-12-22：v1.14.0 交付。通知栏「退出组网」按钮（`EXTRA_FROM_NOTIFICATION` 区分来源防误停）+ 对端端口清单三行化（App 图标 / 应用名 / ip:端口 / 包名）+ 新增 `GET /api/icon?pkg=` 按需拉图标接口 + `AppInfo.kt` + Go 端 `appName`。前置备份 `backup_20261222_1730_v1140_pre/src.tar.gz`（34,370,134 字节）、终结存档 `backup_20261222_1830_v1140_final/src.tar.gz`（17,217,690 字节）。commit c7f3725（+ 1abd2ce 清理 iOS/macOS 生成文件跟踪）/ tag v1.14.0 / Release id 492787062（三资产 apk 31,574,231 + exe 6,027,264 + src 7,712,166）。真机 versionName=1.14.0 / versionCode=16，通知 `actions=1`，测试 58/58。
